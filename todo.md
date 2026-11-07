@@ -12,8 +12,11 @@
       D0 290 transitions, trigger index 93. The whole prior failure arc ran
       a device faulted by eight-image whole-body streams (guide section 5's
       own warning).
-- [ ] Frequency-counter cross-check (guide section 10: two reads, discard
-      the first) on the healthy device — validates D0's Hz independently
+- [ ] Frequency-counter cross-check: attempted in a fresh process against
+      the configured device — got the ee class (ee-pattern count bytes);
+      a new session desyncs on a configured device. FIX: fold the
+      section 10 reads (two reads, discard the first) INTO doccap before
+      close, on the live session that just captured
 - [ ] Confirm-register discrepancy: 0x0010000F read 0 after loading image 7
       (non-blocking; DONE asserted, capture ran)
 - [ ] Phase 5 unblocked: port doccap's proven exchange into the plugin's
