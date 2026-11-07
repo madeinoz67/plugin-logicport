@@ -2,30 +2,24 @@
 
 ## Deferrals (owner named, not silent holds)
 
-- [ ] DEFERRED → PRINCIPAL (HANDS): ONE more power-cycle (the last runs'
-   no-op streams jammed the RX; nothing software clears it). On "ran" I
-   fire `cfull` as the FIRST action on the fresh device — the
-   capture_full.c port with unconfigure + chunked flush + re-assert
-   (addendum 81). That is the complete discriminator.
 - [ ] DEFERRED → PRINCIPAL: six iCloud sync duplicates (`* 2.*` files) —
       one rm pass when you say.
 
 ## Active
 
-- [x] Standalone slice REHEARSED END TO END on the live server (2026-11-07,
-      two serves): discover + connect + parameter_read PASS (status=25,
-      quality valid). parameter_apply REFUSED at stale vectors row
-      `freq-a-select` (adapter sends the rate rework's C3 page-select; the
-      row predates it). capture_start RUNS (cap-db5d7561c36e, state
-      capturing, count-bound 64) and aborts at finalise with
-      `finalise_refused` — the same stale-vectors wall at the read path.
-      MCP surface mapped too (23 bws_v1 tools; capture_start needs
-      device_id + count/duration_s bound). One root cause for both legs:
-      vectors freshness = Phase 3 = engine running = the force-trigger go.
-      read_samples itself is adapter-proven against the mock exchange
-      (green suite test).
+- [x] FIRST REAL CAPTURE (doccap-run1, addendum 83): guide-verbatim recipe
+      on fresh power — image 7 page-exchanged, 3 Mbaud, five planes 2048B,
+      D0 290 transitions, trigger index 93. The whole prior failure arc ran
+      a device faulted by eight-image whole-body streams (guide section 5's
+      own warning).
+- [ ] Frequency-counter cross-check (guide section 10: two reads, discard
+      the first) on the healthy device — validates D0's Hz independently
+- [ ] Confirm-register discrepancy: 0x0010000F read 0 after loading image 7
+      (non-blocking; DONE asserted, capture ran)
+- [ ] Phase 5 unblocked: port doccap's proven exchange into the plugin's
+      configure (one image, page exchange, 3 Mbaud) and validate
+      read_samples against this capture; then Phase 3 vectors from a
+      journal of the working session
 - [ ] d9 test-vehicle work when a request arrives — PRIORITY OVERRIDES ALL
       LOCAL ROWS (principal directive); blocked-on-SDK/gateway items get
       messaged to the d9 session for THEIR todo, per the same directive.
-- [ ] Phase 3: vectors rebuild from a clean capture (needs configure inside
-      its budget + the engine running).
