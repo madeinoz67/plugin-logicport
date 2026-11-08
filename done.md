@@ -91,3 +91,12 @@
   test asserting it); a Windows updater conflict-block defect was found and
   fixed in the same PR. Open obligation: gateway PINNED_FILE_SET gains the
   workflow file in the pointer PR after the next tagged SDK release.
+
+## 2026-11-09 — capture reproducible; confirm-register law
+
+- Second full capture on a fresh power cycle (doccap-run2): five planes,
+  D0 232 transitions -> 113.3 Hz, trigger index 315. REPRODUCIBLE.
+- 0x0010000F confirm: stale on first read post-load (0/1), CORRECT (7) on
+  live-session re-read — the first-read-stale law extends to it.
+- Counter cross-check still patterned garbage in-session (0x07-patterned);
+  may need capture ARMED not completed. Open, non-blocking.
