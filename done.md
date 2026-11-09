@@ -100,3 +100,21 @@
   live-session re-read — the first-read-stale law extends to it.
 - Counter cross-check still patterned garbage in-session (0x07-patterned);
   may need capture ARMED not completed. Open, non-blocking.
+
+## 2026-11-09 — Phase 5 port: the plugin loads like doccap
+
+- protocol.image_for_load (ddf6eda): one slot with the first two
+  4096-byte pages exchanged, composing extract_ccf_slot +
+  swap_first_pages; rejects a slot of two pages or less. Tests pin the
+  exchange and the floor.
+- configure_fpga rewired (5c07c5a): image_for_load instead of the
+  whole-body stream, LOAD_BAUD (3 Mbaud, guide section 4) raised before
+  the pass, flush restores 460800 for the command dialect. The
+  faulted-era "whole body reaches the working dialect" comments retired
+  everywhere (addendum 82 killed their evidence).
+- Suite 140 passed / 2 skipped; ruff clean; descriptor check green on
+  the PINNED SDK (venv 0.24.0).
+- Watch row: the GLOBAL benchweave-sdk CLI (0.4.1) refuses this
+  descriptor's otdp pin 0.2.4 (served range tops at 0.2.2) — an SDK
+  registry fact, not a plugin defect; matters only when the SDK pin
+  bumps past 0.24.
