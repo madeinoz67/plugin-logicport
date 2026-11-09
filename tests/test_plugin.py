@@ -709,6 +709,18 @@ def _synthetic_ccf(tmp_path, slot_len=8208):
     return str(path), hashlib.sha256(blob).hexdigest()
 
 
+def _unconfigure_prologue():
+    """Guide section 5's load preamble: the 3 Mbaud raise, then the
+    unconfigure pair (C3 page 0x0010, C1 word 0x0000 = 0x00 — doccap's
+    exact bytes, never 0x61 which faults the device), settle, purge."""
+    return [
+        _exchange(proto.ftdi_set_baud(proto.LOAD_BAUD), {}),
+        _exchange(proto.stream_send(proto.frame_c3(proto.segment_of(proto.REG_STATUS))), {}),
+        _exchange(proto.stream_send(proto.frame_c1(0x0000, b"\x00")), {}),
+        _exchange(proto.ftdi_purge("rx"), {}),
+    ]
+
+
 def _fpga_pass_script(bitstream, done_reads, chunk_sent=None, stop_after_short_chunk=False):
     """The section 5 pass over MockHost: pulse, DONE-clear check, INIT
     poll, the bitstream chunks, then the DONE pin reads.
@@ -798,7 +810,7 @@ def test_configure_fpga_done_pin_never_asserts_refuses(tmp_path, monkeypatch):
 
     async def run():
         host = MockHost(
-            [_exchange(proto.ftdi_set_baud(proto.LOAD_BAUD), {})]
+            _unconfigure_prologue()
             + _fpga_pass_script(bytes(8208), [b"\x00"])
             + _flush_script()
         )
@@ -835,7 +847,7 @@ def test_configure_fpga_done_asserted_still_ok(tmp_path, monkeypatch):
 
     async def run():
         host = MockHost(
-            [_exchange(proto.ftdi_set_baud(proto.LOAD_BAUD), {})]
+            _unconfigure_prologue()
             + _fpga_pass_script(bytes(8208), [b"\x10"])
             + _flush_script()
         )
@@ -878,7 +890,7 @@ def test_configure_fpga_short_write_propagates(tmp_path, monkeypatch):
 
     async def run():
         script = [
-            _exchange(proto.ftdi_set_baud(proto.LOAD_BAUD), {}),
+            *_unconfigure_prologue(),
             _exchange(proto.ftdi_purge("rx"), {}),
             _exchange(proto.ftdi_set_bitmode(proto.BITMODE_RESET, proto.BITMODE_RESET), {}),
                 _exchange(proto.ftdi_set_bitmode(proto.BITBANG_MASK_FPGA, proto.BITMODE_BITBANG), {}),
@@ -941,7 +953,7 @@ def test_configure_fpga_full_pass_real_bitstream():
     async def run():
         host = MockHost(
             [
-                _exchange(proto.ftdi_set_baud(proto.LOAD_BAUD), {}),
+                *_unconfigure_prologue(),
                 _exchange(proto.ftdi_purge("rx"), {}),
                 _exchange(proto.ftdi_set_bitmode(0x00, 0x00), {}),
                 _exchange(proto.ftdi_set_bitmode(0x07, 0x01), {}),
@@ -1982,7 +1994,7 @@ def test_configure_fpga_retries_when_done_never_asserts(monkeypatch, tmp_path):
 
     async def run():
         host = _AdvancingPinsHost(
-            [_exchange(proto.ftdi_set_baud(proto.LOAD_BAUD), {})]
+            _unconfigure_prologue()
             + _fpga_pass_script(bitstream, [b"\x00"])  # pass 1: DONE never
             + _fpga_pass_script(bitstream, [b"\x10"])  # pass 2: DONE asserts
             + _flush_script()
@@ -2024,7 +2036,7 @@ def test_configure_fpga_fails_a_short_bitstream_send(monkeypatch, tmp_path):
         # Chunk 2 reports 5000 of 10000 bytes sent: the pass fails at the
         # chunk, resets the interface mode, and never polls DONE.
         host = _AdvancingPinsHost(
-            [_exchange(proto.ftdi_set_baud(proto.LOAD_BAUD), {})]
+            _unconfigure_prologue()
             + _fpga_pass_script(
                 bitstream, [b"\x10"], chunk_sent={1: 5000}, stop_after_short_chunk=True
             )

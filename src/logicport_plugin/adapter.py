@@ -740,6 +740,18 @@ class Plugin:
         # Mbaud"; doccap's whole-session rate (addendum 83). The resync
         # flush after a DONE pass restores the 460800 command rate.
         await self.services.transfer(proto.ftdi_set_baud(proto.LOAD_BAUD), context)
+        # Guide section 5: "To change image, unconfigure first. A configured
+        # device keeps DONE high, so a new stream is a no-op. Write 0x00 to
+        # register 0x00100000, confirm DONE drops." The register is page
+        # 0x0010, word 0x0000 — the same C3/C1 pair doccap sends (raw
+        # stream writes, no reply contract: fire, settle 100 ms, purge).
+        # Harmless on an unconfigured device (doccap ran it on both fresh
+        # power cycles); the payload is 0x00 — NEVER 0x61, which faults the
+        # device (guide's fault table, replug-only).
+        await self.services.transfer(proto.stream_send(proto.frame_c3(proto.segment_of(proto.REG_STATUS))), context)
+        await self.services.transfer(proto.stream_send(proto.frame_c1(0x0000, b"\x00")), context)
+        await _pace_wait(0.1)
+        await self.services.transfer(proto.ftdi_purge("rx"), context)
         for attempt in range(1, attempts + 1):
             outcome = await self._fpga_pass(context, bitstream, poll_ms)
             if outcome is not None:
@@ -764,6 +776,7 @@ class Plugin:
                             "bitstream_bytes": len(bitstream),
                             "digest_verified": True,
                             "checksum_ok": header.checksum_ok,
+                            "unconfigured": True,
                             "pages_swapped": True,
                             "init_asserted": outcome["init_asserted"],
                             "done": outcome["done"],
