@@ -695,3 +695,32 @@ def test_command_counter_continuity():
     assert proto.counter_step(0x3B, 0x3D) == "gap"  # one command lost
     assert proto.counter_step(0x3C, 0x3C) == "repeat"  # duplicate frame
     assert proto.counter_step(0xFF, 0x00) == "ok"  # modular wrap (fold R1)
+
+# --- Guide section 5: one page-exchanged image per load (addendum 82/83) ---
+
+def test_image_for_load_exchanges_first_two_pages():
+    # Eight slots of 513*16 = 8208 bytes each, slot 1 page-tagged so the
+    # exchange is visible. image_for_load composes extract_ccf_slot with
+    # swap_first_pages: out comes slot 1 alone, first two pages exchanged.
+    def page(tag):
+        return bytes([tag]) * 4096
+    count = str(513 ^ proto.CCF_XOR_KEY).encode()
+    line = b",".join([count] * 9) + b"\n"
+    slot0 = b"\xee" * 8208
+    slot1 = page(0xCC) + page(0xDD) + b"\x0b" * 16  # 8208, two full pages + tail
+    body = slot0 + slot1 + b"\xee" * (8208 * 6)
+    raw = line + body
+    header = proto.parse_ccf_header(raw)
+    image = proto.image_for_load(raw, header, 1)
+    assert image == page(0xDD) + page(0xCC) + b"\x0b" * 16
+    assert len(image) == 8208
+
+
+def test_image_for_load_rejects_short_slot():
+    # Two pages are the exchange minimum; a 64-byte slot cannot be loaded.
+    count = str(4 ^ proto.CCF_XOR_KEY).encode()
+    line = b",".join([count] * 9) + b"\n"
+    raw = line + b"\x00" * (8 * 64)
+    header = proto.parse_ccf_header(raw)
+    with pytest.raises(ValueError):
+        proto.image_for_load(raw, header, 0)

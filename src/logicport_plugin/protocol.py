@@ -609,6 +609,27 @@ def extract_ccf_slot(data: bytes, header: CcfHeader, slot: int) -> bytes:
     return bytes(data[offset : offset + length])
 
 
+#: The guide's loadable image: one slot with the first two 4096-byte pages
+#: exchanged ("without this DONE never asserts", Client Guide section 5) and
+#: the two-page minimum that exchange requires. The first REAL capture
+#: (addendum 83) loaded image 7 exactly this way; the whole-body stream that
+#: every earlier run sent FAULTS the device (guide: "Load one image, never
+#: all eight. A single stream of the whole body faulted the device.").
+CCF_PAGE_EXCHANGE_BYTES = 8192
+
+
+def image_for_load(data: bytes, header: CcfHeader, slot: int) -> bytes:
+    """One slot's bitstream, page-exchanged and ready to stream (Guide §5).
+
+    Composes the two existing tested helpers; raises ValueError when the
+    slot is not longer than two pages (the exchange needs both fully).
+    """
+    image = extract_ccf_slot(data, header, slot)
+    if len(image) <= CCF_PAGE_EXCHANGE_BYTES:
+        raise ValueError("slot must be longer than two 4096-byte pages to exchange")
+    return swap_first_pages(image)
+
+
 def swap_first_pages(payload: bytes) -> bytes:
     """Swap the first two 4096-byte pages of a bitstream slot (§5 step 6).
 
