@@ -118,3 +118,9 @@
   descriptor's otdp pin 0.2.4 (served range tops at 0.2.2) — an SDK
   registry fact, not a plugin defect; matters only when the SDK pin
   bumps past 0.24.
+- Unconfigure prologue (4a8562b): guide section 5's "to change image,
+  unconfigure first" — C3 page 0x0010 + C1 word 0x0000 = 0x00 (doccap's
+  bytes, raw, no reply contract), 100 ms settle, purge, before the
+  load. Without it the bench device (still holding image 7) would
+  ignore the adapter's stream. Suite 140/2, lint clean, pinned check
+  green.

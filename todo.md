@@ -16,11 +16,13 @@
       device faulted by eight-image whole-body streams.
 - [x] Phase 5 adapter port LANDED (ddf6eda + 5c07c5a): configure_fpga
       loads one page-exchanged image at 3 Mbaud, guide-verbatim.
-- [ ] NEXT: bench-validate the plugin's own configure_fpga against the
-      live device (the recipe is proven as a tool; the adapter's
-      transfer-layer version of it is not yet), then read_samples
-      against a fresh capture. One continuous session; a mid-session
-      close/reopen desyncs (ee-class law).
+- [ ] NEXT (hardware returns tonight — HOLD until then): bench-validate
+      the plugin's own configure_fpga against the live device (the
+      recipe is proven as a tool; the adapter's transfer-layer version
+      of it is not yet), then read_samples against a fresh capture. One
+      continuous session; a mid-session close/reopen desyncs (ee-class
+      law). The unconfigure prologue (4a8562b) handles the
+      already-configured state the device is in right now.
 - [ ] Frequency-counter cross-check: fold the section 10 reads (two
       reads, discard the first) INTO doccap on the live session that
       just captured — a fresh process desyncs on a configured device.
