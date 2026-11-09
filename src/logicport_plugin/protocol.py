@@ -108,16 +108,18 @@ RESYNC_ATTEMPTS_MAX = 20
 # --- Register map (Protocol §5b) ------------------------------------------
 #
 # The documented register addresses are 24- to 32-bit; the C1/C2 frame
-# carries a 16-bit address field. NO wire mapping is hardware-proven: the
-# 2026-10-26 read-only probes (record section 10) got the same zero-data
-# reply shape at every address tried, so the low-16 decomposition below is
-# consistent with the observed ACK framing and untested against register
-# data. The sample-plane addresses live in one page (0x02000000) whose
-# offsets fit the 16-bit field without collision, so they are encoded
-# low-16 too.
+# carries a 16-bit address field and the page is selected separately by a
+# C3 frame carrying ``addr >> 16`` (:func:`segment_of`). That model is
+# hardware-proven as of the 2026-10-28/29 write-then-read-back experiment:
+# four pages were exercised live and every C3 acked in grammar with the
+# following reads answering on the selected page. The 2026-10-26
+# read-only probes saw zeros at every address because their frames
+# omitted the C3 select entirely, not because there is no address on the
+# wire.
 # Three documented addresses collide on low-16 (0x1000000, 0x2000000,
-# 0x40000000 all reduce to 0x0000) — their wire encoding is NOT decoded,
-# and :func:`wire_address` refuses them rather than guessing a page-bank.
+# 0x40000000 all reduce to 0x0000). The collision is resolved one frame
+# earlier by the C3 select, so :func:`wire_address` masks and does not
+# refuse: the low word and the segment together name the register.
 
 REG_STATUS = 0x100000  # read: status read — the §5c bit decode is retracted (2026-10-26, #562)
 REG_WIRE_STATUS = 0x100001  # read: 9 wire-status bytes
@@ -135,8 +137,9 @@ PLANE_D24_D31 = 0x02004000
 PLANE_FLAGS = 0x02009000
 
 #: The five plane bases in channel order, flags last.
-#: RETRACTED 2026-10-28: the wire carries no address (see docs addenda 5/6);
-#: kept for history, do not use.
+#: RETRACTED marker removed 2026-10-29 — superseded by the C3 page-select
+#: experiment; the plane bases are live addresses (see the register-map note
+#: above and :func:`sample_plane_wire_address`).
 PLANE_BASES = (PLANE_D0_D7, PLANE_D8_D15, PLANE_D16_D23, PLANE_D24_D31, PLANE_FLAGS)
 
 #: Ping-pong page stride within the sample page. ASSUMPTION (flagged): the
@@ -144,6 +147,10 @@ PLANE_BASES = (PLANE_D0_D7, PLANE_D8_D15, PLANE_D16_D23, PLANE_D24_D31, PLANE_FL
 #: chunks — five planes from each of two capture pages — but does not state
 #: the second page's address. A 0x400 stride keeps every plane+base inside
 #: the 16-bit field and matches the plane geometry ((N+1)/2 <= 1024 bytes).
+#: Now that the C3 select is proven, the more likely answer is that the
+#: second capture page differs in the SEGMENT rather than in a 0x400
+#: offset — this constant is the unproven half and the thing to re-test
+#: first if capture reads land on one page twice.
 PAGE_STRIDE = 0x400
 
 #: Column bound: N <= 0x7FF (2047) per Protocol §6.1/§6.7; a column covers
@@ -468,23 +475,26 @@ def sample_mode_byte(clk_state: int, other_state: int) -> int:
 def wire_address(register: int) -> int:
     """Map a documented register address to the 16-bit C1/C2 address word.
 
-    RETRACTED 2026-10-28: the wire carries no address (see docs addenda
-    5/6); kept for history, do not use.
+    Current model, which supersedes the 2026-10-28 retraction that stood
+    here: the C1/C2 field carries the LOW 16 bits and the page is selected
+    separately by the C3 frame via :func:`segment_of`, which carries
+    ``addr >> 16``. Masking here is therefore correct, not a compromise —
+    the collision this function cannot resolve alone is resolved one frame
+    earlier.
 
-    The frame field is 16 bits (§5b). NO mapping here is hardware-proven:
-    the 2026-10-26 read-only probes (record section 10) returned the same
-    zero-data reply shape for every address tried, so the low-16
-    decomposition is consistent with the observed ACK framing and
-    untested against register data — a read-only probe cannot
-    discriminate it, and the discriminating experiment (register write,
-    then read-back) has not been run. The record's page-qualified
-    addresses (status 0x100000, sequencer 0x200000/0x600000, sample
-    0x02000000, counter 0x40000000, trigger word 0x1000000) encode low-16
-    here on that assumption. FLAGGED: several families collide on low-16
-    (status 0x100000 and counter select 0x40000000 both reduce to 0x0000,
-    and sequencer segments 0 and 1 share every offset word); this function
-    is the one place to fix when a register-data probe pins the
-    decomposition.
+    The discriminating experiment HAS been run: register write then
+    read-back, on 2026-10-28 and 2026-10-29. Its answer was that the page
+    select is the C3 frame and not the write path. Four pages were
+    exercised live — frequency 0x4000, sample 0x0200, status 0x0010, mode
+    0x2000 — and every C3 acked in grammar with the following reads
+    answering on the selected page.
+
+    History, kept so the reversal stays legible: this docstring previously
+    said the discriminator "has not been run" and marked the function
+    RETRACTED, after addenda 5 and 6 argued the wire carries no address at
+    all. Both statements are now false against hardware, and
+    ``wire_plan``'s addenda-5/6 model is superseded for the same reason
+    (issue #562, record addenda 83/84).
     """
     if not isinstance(register, int) or isinstance(register, bool) or register < 0:
         raise ValueError("register must be a nonnegative int")
@@ -514,8 +524,10 @@ def segment_of(register: int) -> int:
 def sample_plane_wire_address(plane: int, page_base: int) -> int:
     """Wire address of one sample-plane chunk (Protocol §6.1).
 
-    RETRACTED 2026-10-28: the wire carries no address (see docs addenda
-    5/6); kept for history, do not use.
+    Current model, which supersedes the 2026-10-28 retraction that stood
+    here: the frame carries an address, and the page travels in the C3
+    select (:func:`segment_of`), so this function is live rather than
+    historical.
 
     ``plane`` indexes PLANE_BASES (0-3 channel data, 4 flags); the page
     base is ``(tp + 1 + prescale) mod 0x400`` (plus PAGE_STRIDE for the
