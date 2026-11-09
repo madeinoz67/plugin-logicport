@@ -54,12 +54,18 @@ FPGA_BITSTREAM_START = 0x04  # bitstream-start byte (Protocol §5 step 7)
 INIT_READ_TIMEOUT_MS = 5000
 INIT_WRITE_TIMEOUT_MS = 5000
 INIT_LATENCY_MS = 4
-#: 460800 everywhere — the rate the WORKING C tool loads at (full_load.c
-#: sets 460800 and streams the whole body successfully, twice on 2026-11-06).
-#: The Technical Reference's load-recipe step 1 claims 3 Mbaud; measured on
-#: this unit the 3 Mbaud load produces an 00/EE alternating filler state,
-#: so the claim is wrong for this hardware. Bench is operational truth.
+#: 460800 — the command-dialect rate (every C tool runs its commands at
+#: 460800). The load-recipe history: full_load.c loaded the WHOLE BODY at
+#: 460800 and its "working dialect" was the faulted-device state (addendum
+#: 82: a whole-body stream faults the device, the guide's own section 5
+#: warning). The proven load is doccap (addendum 83): ONE page-exchanged
+#: image at 3 Mbaud — Client Guide section 4. The earlier note here that
+#: claimed 3 Mbaud produces filler was measured on the faulted unit.
 INIT_BAUD = 460800
+
+#: The FPGA load rate, Client Guide section 4 ("Three Mbaud"); doccap's
+#: proven recipe runs the whole session at this rate (addendum 83).
+LOAD_BAUD = 3_000_000
 
 #: Bitstream configuration is the one phase where the serial rate dominates,
 #: and the arithmetic is unforgiving. At 460800 baud, 8N1 costs ten bit times
