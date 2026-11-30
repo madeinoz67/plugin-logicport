@@ -15,6 +15,7 @@ ones, and the harness must refuse them inside its own instance.
 
 import fcntl
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -24,8 +25,10 @@ import stat
 import subprocess
 import sys
 import time
+import types
 import uuid
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -42,6 +45,7 @@ OPTIONS = {
     "": {"--json", "--verbose"},
     "doctor": {"--fixture"},
     "launch": {"--run-id", "--fixture"},
+    "tripwire-control": {"--run-id"},
     "cleanup": {"--run-id"},
 }
 SELECTION_WORDS = (
@@ -719,6 +723,149 @@ def test_an_instance_that_died_without_closing_leaves_the_tripwire_state_unknown
     assert body["refusal"] == "tripwire_state_unknown"
     assert body["child"] == {"pid": pid, "exited": True, "stop": "already_exited"}
     assert not (EVIDENCE_ROOT / run_id / "close.json").exists()
+
+
+def test_tripwire_control_catches_a_synthetic_device_open_before_any_access(run_id):
+    """The deliberate attempt is made inside the run's own instance and refused at the boundary.
+
+    The last two attempts call the pinned SDK's own device-open functions with synthetic
+    endpoints. Their ``origin`` shows where the tripwire stopped them: the driver load each
+    opener executes before anything else.
+    """
+    pid = launched(run_id)["child"]["pid"]
+    result = skill("tripwire-control", "--run-id", run_id)
+    assert result.returncode == 0, result.stderr
+    body = report(result)
+    assert body["status"] == "caught"
+    assert body["device_open_attempts"] == 4
+    assert instance_pids(run_id) == [pid], "the same instance is still serving, still armed"
+    control = without_times(record(run_id, "tripwire-control.json"))
+    armed = {**ARMED, "attempts": 4}
+    assert control == {
+        "schema": 1,
+        "run_id": run_id,
+        "status": "caught",
+        "attempted": 4,
+        "refused": 4,
+        "reached_driver": 0,
+        "attempts": [
+            {
+                "boundary": "pyftdi",
+                "call": "import",
+                "origin": "__main__.load",
+                "refused": True,
+            },
+            {
+                "boundary": "serial",
+                "call": "import",
+                "origin": "__main__.load",
+                "refused": True,
+            },
+            {
+                "boundary": "pyftdi",
+                "call": "open_ftdi",
+                "origin": "benchweave_sdk_server.ftdi._require_backend",
+                "refused": True,
+            },
+            {
+                "boundary": "serial",
+                "call": "open_serial_port",
+                "origin": "benchweave_sdk_server.serial.open_serial_port",
+                "refused": True,
+            },
+        ],
+        "tripwire": armed,
+    }
+    cleaned = skill("cleanup", "--run-id", run_id)
+    assert cleaned.returncode == 0, cleaned.stderr
+    cleanup = report(cleaned)
+    assert cleanup["status"] == "cleaned"
+    assert cleanup["device_open_attempts"] == 4, "every attempt is accounted for by the control"
+    assert cleanup["run"] == {"tripwire": "armed", "attempts": 4}
+    assert without_times(record(run_id, "close.json"))["tripwire"] == armed
+    assert instance_pids(run_id) == []
+
+
+def test_the_tripwire_control_runs_once_per_run(run_id):
+    """A second control would add attempts no record accounts for; it is refused."""
+    launched(run_id)
+    assert skill("tripwire-control", "--run-id", run_id).returncode == 0
+    before = digests(run_id)
+    body = refused(skill("tripwire-control", "--run-id", run_id), "tripwire_control_already_run")
+    assert body["device_open_attempts"] == 4
+    assert digests(run_id) == before
+
+
+@pytest.mark.parametrize(
+    "tamper",
+    [
+        pytest.param("state", id="record-reports-unknown"),
+        pytest.param("truncate", id="record-corrupt"),
+        pytest.param("unlink", id="record-missing"),
+    ],
+)
+def test_a_run_whose_tripwire_records_cannot_be_read_fails_cleanup(run_id, tamper):
+    """Unknown fails: the instance is still stopped, the evidence kept, the run not certified."""
+    pid = launched(run_id)["child"]["pid"]
+    path = EVIDENCE_ROOT / run_id / "launch.json"
+    if tamper == "unlink":
+        path.unlink()
+    elif tamper == "truncate":
+        path.write_text(path.read_text()[:30])
+    else:
+        launch = json.loads(path.read_text())
+        launch["tripwire"]["state"] = "unknown"
+        path.write_text(json.dumps(launch))
+    result = skill("cleanup", "--run-id", run_id)
+    assert result.returncode == 1, result.stderr
+    body = report(result)
+    assert body["status"] == "failed"
+    assert body["refusal"] == "tripwire_state_unknown"
+    assert body["child"] == {"pid": pid, "exited": True, "stop": "request"}
+    assert body["run"] == {"tripwire": "unknown", "attempts": 0}
+    assert instance_pids(run_id) == []
+    assert without_times(record(run_id, "close.json"))["status"] == "closed"
+    failed = without_times(record(run_id, "cleanup.json"))
+    assert failed["status"] == "failed"
+    assert failed["refusal"] == "tripwire_state_unknown"
+
+
+def test_the_control_stops_before_the_sdk_openers_when_a_load_is_not_refused(tmp_path, monkeypatch):
+    """Unit check of the control's gate: the one branch an operator run must never show.
+
+    A broken tripwire on a machine with the device attached must still not
+    reach the SDK's device-open functions. A blind tripwire and stub driver
+    modules stand in for that here, so no real driver is loaded. This is the
+    only check that does not go through the entry point: the instance runs
+    under ``python -I`` and nothing from outside can break its tripwire.
+    """
+    helpers = SKILL / "helpers"
+    spec = importlib.util.spec_from_file_location(
+        "verify_instance_under_test", helpers / "verify_instance.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    sys.path.remove(str(helpers))  # the module puts its own directory first; undo that here
+    armed = {"state": "armed", "attempts": 0, "reason": None}
+    blind = SimpleNamespace(attempts=[], require_armed=lambda: armed)
+    for name in ("pyftdi", "pyftdi.ftdi", "serial"):
+        monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
+    run = SimpleNamespace(id="t-unit-control-0000", dir=tmp_path)
+    record = module.tripwire_control(module.Instance(run, b"", blind))
+    assert [record[key] for key in ("status", "attempted", "refused", "reached_driver")] == [
+        "not_caught", 2, 0, 2,
+    ]
+    assert [attempt["call"] for attempt in record["attempts"]] == ["import", "import"]
+    assert "benchweave_sdk_server.ftdi" not in sys.modules, "the SDK openers were never reached"
+
+
+def test_control_refuses_a_run_whose_instance_is_not_serving(run_id):
+    launched(run_id)
+    assert skill("cleanup", "--run-id", run_id).returncode == 0
+    before = digests(run_id)
+    body = refused(skill("tripwire-control", "--run-id", run_id), "instance_not_running")
+    assert body["child"] == {"pid": body["child"]["pid"], "exited": False, "stop": "none"}
+    assert digests(run_id) == before
 
 
 @pytest.mark.parametrize(

@@ -41,6 +41,11 @@ import verify_support  # noqa: E402  (the script directory is not on sys.path un
 import verify_tripwire  # noqa: E402
 
 REQUEST_TIMEOUT_S = 10.0
+#: Endpoints for the tripwire control that cannot name a real device: no
+#: vendor is called ``verify-logicport-synthetic``, and the port is a name
+#: inside the run directory that nothing creates.
+SYNTHETIC_FTDI_URL = "ftdi://verify-logicport-synthetic/254"
+SYNTHETIC_SERIAL_PORT = "no-such-device"
 
 
 class Failed(Exception):
@@ -66,6 +71,7 @@ class Instance:
         self.adapter: Any = None
         self.descriptor: dict[str, Any] = {}
         self.stopped: asyncio.Future[None] | None = None
+        self.controlled = False
         self.exit_code = 1
         self.busy = asyncio.Lock()
 
@@ -155,13 +161,78 @@ async def start(instance: Instance) -> None:
     instance.state = "ready"
 
 
-async def stop(instance: Instance) -> dict[str, Any]:
+def _attempt(tripwire: Any, boundary: str, call: str, action: Any) -> dict[str, Any]:
+    """One synthetic device-open attempt. ``refused`` is true only when the tripwire raised."""
+    before = len(tripwire.attempts)
+    attempt: dict[str, Any] = {
+        "boundary": boundary,
+        "call": call,
+        "origin": "unknown",
+        "refused": False,
+    }
+    try:
+        action()
+    except verify_tripwire.DeviceOpenRefused as refused:
+        attempt["origin"] = refused.origin
+        attempt["refused"] = len(tripwire.attempts) == before + 1
+    return attempt
+
+
+def tripwire_control(instance: Instance) -> dict[str, Any]:
+    """The deliberate synthetic device-open attempt, made inside this instance.
+
+    First come the two driver loads that the pinned SDK's openers execute
+    before anything else. Loading a driver touches no device (the pyftdi and
+    pyusb modules only import and define), so this half is safe even if the
+    tripwire were broken. Only when the tripwire has just refused both does
+    the control call the SDK's own device-open functions, with endpoints that
+    cannot name a real device. An attempt the tripwire does not refuse ends
+    the control: the second half is never reached.
+    """
+    import importlib
+
+    def load(module: str) -> None:
+        importlib.import_module(module)
+
+    tripwire = instance.tripwire
+    attempts = [
+        _attempt(tripwire, "pyftdi", "import", lambda: load("pyftdi.ftdi")),
+        _attempt(tripwire, "serial", "import", lambda: load("serial")),
+    ]
+    if all(attempt["refused"] for attempt in attempts) and instance.tripwire_block() is not None:
+        from benchweave_sdk_server import ftdi, serial
+
+        endpoint = str(instance.run.dir / SYNTHETIC_SERIAL_PORT)
+        attempts += [
+            _attempt(tripwire, "pyftdi", "open_ftdi", lambda: ftdi.open_ftdi(SYNTHETIC_FTDI_URL)),
+            _attempt(
+                tripwire,
+                "serial",
+                "open_serial_port",
+                lambda: serial.open_serial_port(endpoint, {}),
+            ),
+        ]
+    refused = sum(attempt["refused"] for attempt in attempts)
+    return {
+        "schema": verify_support.SCHEMA,
+        "run_id": instance.run.id,
+        "status": "caught" if refused == len(attempts) == 4 else "not_caught",
+        "attempted": len(attempts),
+        "refused": refused,
+        "reached_driver": len(attempts) - refused,
+        "attempts": attempts,
+        "recorded_at": verify_support.now(),
+        "tripwire": instance.tripwire_block(),
+    }
+
+
+async def stop(instance: Instance, reason: str = "stop") -> dict[str, Any]:
     """Close the adapter as the SDK host does and record it; the reply is sent before the exit."""
     record = {
         "schema": verify_support.SCHEMA,
         "run_id": instance.run.id,
         "status": "failed",
-        "reason": "stop",
+        "reason": reason,
         "adapter_closed": False,
         "transport_closed": False,
         "recorded_at": verify_support.now(),
@@ -173,7 +244,8 @@ async def stop(instance: Instance) -> dict[str, Any]:
         record["adapter_closed"] = True
         record["transport_closed"] = instance.host.closed is True
         record["tripwire"] = instance.tripwire_block()
-        if record["transport_closed"] and record["tripwire"] is not None:
+        clean = reason == "stop" and record["transport_closed"] and record["tripwire"] is not None
+        if clean:
             record["status"] = "closed"
             instance.exit_code = 0
     except Exception:
@@ -185,6 +257,19 @@ async def stop(instance: Instance) -> dict[str, Any]:
     return {"op": "stop", "status": record["status"]}
 
 
+async def control(instance: Instance, op: str) -> dict[str, Any]:
+    """Run the tripwire control once. A tripwire that does not catch ends the instance."""
+    if instance.controlled:
+        return {"op": op, "refusal": "tripwire_control_already_run"}
+    instance.controlled = True
+    record = tripwire_control(instance)
+    instance.run.write("tripwire-control.json", record)
+    if record["status"] != "caught":
+        # The state is unknown now: stop serving, close, and leave a failed close record.
+        await stop(instance, "tripwire_control_failed")
+    return {"op": op, "status": record["status"]}
+
+
 async def dispatch(instance: Instance, request: Any) -> dict[str, Any]:
     op = request.get("op") if isinstance(request, dict) else None
     if instance.state != "ready" or instance.stopped is None:
@@ -194,16 +279,22 @@ async def dispatch(instance: Instance, request: Any) -> dict[str, Any]:
     if op == "stop":
         async with instance.busy:
             return await stop(instance)
+    if op == "tripwire-control":
+        async with instance.busy:
+            return await control(instance, op)
     return {"op": op, "refusal": "instance_request_unknown"}
 
 
 async def handle(instance: Instance, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
     """One control connection: one request line in, one reply line out."""
+    op = None
     try:
         line = await asyncio.wait_for(reader.readline(), REQUEST_TIMEOUT_S)
-        reply = await dispatch(instance, json.loads(line) if line else None)
+        request = json.loads(line) if line else None
+        op = request.get("op") if isinstance(request, dict) else None
+        reply = await dispatch(instance, request)
     except Exception:
-        reply = {"op": None, "refusal": "instance_request_failed"}
+        reply = {"op": op, "refusal": "instance_request_failed"}
     try:
         writer.write(json.dumps(reply).encode() + b"\n")
         await asyncio.wait_for(writer.drain(), REQUEST_TIMEOUT_S)

@@ -158,6 +158,9 @@ REFUSAL_FIXES: dict[str, str] = {
     "instance_not_running": (
         f"launch the run first: {ENTRY_COMMAND} launch --run-id <run-id>"
     ),
+    "instance_request_failed": (
+        f"report the refusal code and the skill version at {ISSUE_URL}"
+    ),
     "instance_still_present": _cleanup_again(),
     "instance_start_timeout": f"launch a new run: {ENTRY_COMMAND} launch",
     "instance_unresponsive": (
@@ -182,6 +185,11 @@ REFUSAL_FIXES: dict[str, str] = {
     "sdk_not_installed": "install the project's test extra: uv sync --extra test",
     "sdk_pin_unverifiable": "pin the SDK exactly: benchweave-sdk[scaffold,server]==<version>",
     "sdk_version_mismatch": "install the pinned SDK: uv sync --extra test",
+    "tripwire_control_already_run": f"run cleanup, then start a new run: {ENTRY_COMMAND} launch",
+    "tripwire_not_caught": (
+        f"report the refusal code and the skill version at {ISSUE_URL}, and do not treat a run"
+        " from this checkout as proof until it is fixed"
+    ),
     "tripwire_state_unknown": _in_clean_process(),
 }
 
@@ -538,6 +546,13 @@ _DOCTOR = {
     "control_socket": {"headroom_bytes": "int"},
 }
 
+_CONTROL_ATTEMPT = {
+    "boundary": "enum:pyftdi|serial",
+    "call": "enum:import|open_ftdi|open_serial_port",
+    "origin": "ident",
+    "refused": "bool",
+}
+
 #: The field allowlist of every evidence record. A record with another field
 #: is refused before it is written.
 EVIDENCE_FIELDS: dict[str, dict[str, Any]] = {
@@ -584,9 +599,20 @@ EVIDENCE_FIELDS: dict[str, dict[str, Any]] = {
         "schema": "int",
         "run_id": "slug",
         "status": "enum:closed|failed",
-        "reason": "enum:stop",
+        "reason": "enum:stop|tripwire_control_failed",
         "adapter_closed": "bool",
         "transport_closed": "bool",
+        "recorded_at": "iso",
+        "tripwire": _TRIPWIRE,
+    },
+    "tripwire-control.json": {
+        "schema": "int",
+        "run_id": "slug",
+        "status": "enum:caught|not_caught",
+        "attempted": "int",
+        "refused": "int",
+        "reached_driver": "int",
+        "attempts": ("list", _CONTROL_ATTEMPT),
         "recorded_at": "iso",
         "tripwire": _TRIPWIRE,
     },
@@ -848,25 +874,31 @@ def tripwire_verdict(run: Run) -> int:
 
     Every record must report an armed tripwire, the instance must have
     reached a clean close, and its attempt count must be one the records
-    account for.
+    account for: zero, or the refused attempts of a caught tripwire control.
     """
     try:
         launch = run.read("launch.json")
         armed = _reports_armed(launch, 0)
+        accounted = 0
         if launch["status"] == "ready":
             ready = run.read("ready.json")
             close = run.read("close.json")
+            if (run.dir / "tripwire-control.json").exists():
+                control = run.read("tripwire-control.json")
+                if control["status"] != "caught" or control["refused"] != control["attempted"]:
+                    raise Refusal("tripwire_state_unknown")
+                accounted = control["refused"]
             armed = (
                 armed
                 and _reports_armed(ready, 0)
-                and _reports_armed(close, 0)
+                and _reports_armed(close, accounted)
                 and close["status"] == "closed"
             )
         if not armed:
             raise Refusal("tripwire_state_unknown")
     except Refusal as refusal:
         raise Refusal("tripwire_state_unknown", refusal.detail) from None
-    return 0
+    return accounted
 
 
 def attempts_seen(run: Run) -> int:

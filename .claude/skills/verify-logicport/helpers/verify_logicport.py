@@ -32,9 +32,10 @@ import verify_support  # noqa: E402  (the script directory is not on sys.path un
 import verify_tripwire  # noqa: E402
 
 READY_TIMEOUT_S = 30.0
-IDENTIFY_TIMEOUT_S = 3.0
+IDENTIFY_TIMEOUT_S = 5.0
 STOP_TIMEOUT_S = 10.0
 EXIT_TIMEOUT_S = 5.0
+CONTROL_TIMEOUT_S = 30.0
 
 EPILOG = """\
 exit codes: 0 passed, 1 refused or failed, 2 usage error
@@ -108,6 +109,16 @@ def build_parser() -> argparse.ArgumentParser:
     launch.add_argument(
         "--fixture", default=str(verify_support.DEFAULT_FIXTURE), metavar="FILE", help=FIXTURE_HELP
     )
+    control = _command(
+        commands,
+        "tripwire-control",
+        "make one deliberate synthetic device-open attempt inside the run's instance",
+        "Prove the tripwire. The run's instance tries to load the device drivers and, when both"
+        " loads are refused, calls the pinned SDK's own device-open functions with synthetic"
+        " endpoints. Every attempt must be refused and counted before any access. The instance"
+        " must be serving; the control runs once per run.",
+    )
+    control.add_argument("--run-id", required=True, metavar="ID", help=RUN_ID_HELP)
     cleanup = _command(
         commands,
         "cleanup",
@@ -302,32 +313,74 @@ def _launch(args: argparse.Namespace, tripwire: Any, started: dict[str, Any]) ->
     )
 
 
-def command_cleanup(args: argparse.Namespace, tripwire: Any) -> dict[str, Any]:
-    run = verify_support.open_run(args.run_id)
+def _unharmed(pid: int | None) -> dict[str, Any]:
+    """For a refusal: the child as it was found, so the report says what was left alone."""
+    return {"child": None if pid is None else {"pid": pid, "exited": False, "stop": "none"}}
+
+
+def _instance_identity(run: verify_support.Run) -> tuple[int | None, bool]:
+    """The manifest's child pid, and whether a process holds the run's instance lock.
+
+    A lock holder must be the instance the manifest names: it answers
+    ``identify`` with that pid. A holder that answers with another pid, or
+    that does not answer, is refused before anything is written or asked.
+    """
     child = run.manifest["child"]
     pid = child["pid"] if child else None
-    unharmed: dict[str, Any] = {
-        "child": None if pid is None else {"pid": pid, "exited": False, "stop": "none"}
-    }
-    held = verify_support.lock_held(run.dir)
-    live = pid is not None and child["state"] != "failed"
-    if live and held:
-        try:
-            answer = verify_support.identify(run, IDENTIFY_TIMEOUT_S)
-        except verify_support.Unreachable:
-            raise verify_support.Refusal("instance_unresponsive", f"pid {pid}", unharmed) from None
-        if answer.get("pid") != pid or answer.get("run_id") != run.id:
-            raise verify_support.Refusal("ownership_mismatch", f"pid {pid} answering", unharmed)
-    elif held:
+    if not verify_support.lock_held(run.dir):
+        return pid, False
+    unharmed = _unharmed(pid)
+    if pid is None or child["state"] == "failed":
         raise verify_support.Refusal("ownership_unverifiable", extra=unharmed)
+    try:
+        answer = verify_support.identify(run, IDENTIFY_TIMEOUT_S)
+    except verify_support.Unreachable:
+        raise verify_support.Refusal("instance_unresponsive", f"pid {pid}", unharmed) from None
+    if answer.get("pid") != pid or answer.get("run_id") != run.id:
+        raise verify_support.Refusal("ownership_mismatch", f"pid {pid} answering", unharmed)
+    return pid, True
+
+
+def _require_serving(run: verify_support.Run) -> None:
+    pid, held = _instance_identity(run)
+    if not held:
+        raise verify_support.Refusal("instance_not_running", extra=_unharmed(pid))
+
+
+def _ask(run: verify_support.Run, op: str, timeout: float) -> dict[str, Any]:
+    """One request to the run's serving instance; a holder that stops answering refuses."""
+    try:
+        return verify_support.control_request(run, {"op": op}, timeout)
+    except verify_support.Unreachable:
+        child = run.manifest["child"]
+        pid = child["pid"] if child else None
+        raise verify_support.Refusal(
+            "instance_unresponsive", f"pid {pid}", _unharmed(pid)
+        ) from None
+
+
+def command_tripwire_control(args: argparse.Namespace, tripwire: Any) -> dict[str, Any]:
+    """Make the deliberate synthetic device-open attempt inside the run's own instance."""
+    run = verify_support.open_run(args.run_id)
+    _require_serving(run)
+    reply = _ask(run, "tripwire-control", CONTROL_TIMEOUT_S)
+    seen = {"device_open_attempts": verify_support.attempts_seen(run)}
+    if reply.get("refusal"):
+        raise verify_support.Refusal(str(reply["refusal"]), extra=seen)
+    record = run.read("tripwire-control.json")
+    if record["status"] != "caught":
+        raise verify_support.Refusal("tripwire_not_caught", extra=seen)
+    return _report(run, record, ["pyproject.toml"], ["tripwire-control.json"])
+
+
+def command_cleanup(args: argparse.Namespace, tripwire: Any) -> dict[str, Any]:
+    run = verify_support.open_run(args.run_id)
+    pid, held = _instance_identity(run)
+    unharmed = _unharmed(pid)
     before = run.evidence()
-    stop = "already_exited" if pid is not None and not held else "none"
-    if live and held:
-        stop = "request"
-        try:
-            verify_support.control_request(run, {"op": "stop"}, STOP_TIMEOUT_S)
-        except verify_support.Unreachable:
-            raise verify_support.Refusal("instance_unresponsive", f"pid {pid}", unharmed) from None
+    stop = "request" if held else ("already_exited" if pid is not None else "none")
+    if held:
+        _ask(run, "stop", STOP_TIMEOUT_S)
     if pid is not None:
         deadline = time.monotonic() + EXIT_TIMEOUT_S
         while verify_support.lock_held(run.dir) and time.monotonic() < deadline:
@@ -344,10 +397,10 @@ def command_cleanup(args: argparse.Namespace, tripwire: Any) -> dict[str, Any]:
     except verify_support.Refusal:
         attempts, state = verify_support.attempts_seen(run), "unknown"
         refusal = "tripwire_state_unknown"
-    expected_ready = run.read("launch.json")["status"] == "ready"
-    survived = all(after.get(name) == digest for name, digest in before.items()) and (
-        not expected_ready or "close.json" in after
-    )
+    child = run.manifest["child"]
+    reached_ready = child is not None and child["state"] == "ready"
+    intact = all(after.get(name) == digest for name, digest in before.items())
+    survived = intact and (not reached_ready or "close.json" in after)
     if refusal is None and not survived:
         refusal = "evidence_invalid"
     record = {
@@ -370,7 +423,12 @@ def command_cleanup(args: argparse.Namespace, tripwire: Any) -> dict[str, Any]:
     return _report(run, record, ["pyproject.toml"], ["cleanup.json"])
 
 
-COMMANDS = {"doctor": command_doctor, "launch": command_launch, "cleanup": command_cleanup}
+COMMANDS = {
+    "doctor": command_doctor,
+    "launch": command_launch,
+    "tripwire-control": command_tripwire_control,
+    "cleanup": command_cleanup,
+}
 
 
 def _plain(report: dict[str, Any]) -> str:
