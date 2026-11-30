@@ -504,7 +504,9 @@ def test_launch_reports_ready_only_after_open_and_the_static_identify(run_id):
     }
     launch = without_times(record(run_id, "launch.json"))
     headroom = launch["doctor"].pop("control_socket")["headroom_bytes"]
-    assert 0 < headroom <= 64
+    # Only the sign holds on every checkout: the room depends on its path length.
+    # The upper calibration runs where a fixture fixes that length, in the minted-run test.
+    assert headroom > 0
     assert launch == {
         "schema": 1,
         "run_id": run_id,
@@ -553,21 +555,70 @@ def test_launch_reports_ready_only_after_open_and_the_static_identify(run_id):
     assert manifest["child"]["state"] == "ready"
 
 
-def test_a_minted_run_keeps_its_evidence_private_under_a_permissive_umask():
-    """AC-4 evidence rules: ``.verify/<run-id>/`` is 0700 at creation and its files 0600."""
-    result = skill("launch", umask=0)
+def skill_in(checkout, *args, umask=None):
+    """The entry point of a checkout's own copy of the skill bytes, run from that checkout."""
+    return subprocess.run(
+        [sys.executable, str(checkout / ENTRY.relative_to(ROOT)), "--json", *args],
+        cwd=checkout,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        **({"umask": umask} if umask is not None else {}),
+    )
+
+
+@pytest.fixture
+def short_checkout():
+    """This checkout's skill bytes at a path 24 bytes long, so a run id's room is known.
+
+    The room a run id has depends on the length of the checkout's path. A minted
+    id is 23 characters: from a path of 66 bytes or more the default launch
+    refuses. From a path under 24 bytes the room is more than the 64 characters
+    of the longest legal run id, so the headroom's upper calibration is true
+    only where the path is at least that long.
+    """
+    base = Path("/tmp").resolve()
+    name = ("lp" + uuid.uuid4().hex[:6]).ljust(23 - len(str(base)), "-")
+    root = base / name
+    root.mkdir()
+    try:
+        shutil.copytree(
+            SKILL, root / SKILL.relative_to(ROOT), ignore=shutil.ignore_patterns("__pycache__")
+        )
+        shutil.copy2(ROOT / "pyproject.toml", root / "pyproject.toml")
+        (root / "src").mkdir()
+        # The adapter is imported from this checkout's environment, so the copy's
+        # file must be that same file: the harness refuses another checkout's.
+        (root / "src" / "logicport_plugin").symlink_to(ROOT / "src" / "logicport_plugin")
+        yield root
+    finally:
+        for run in sorted((root / ".verify").glob("*")):
+            skill_in(root, "cleanup", "--run-id", run.name)
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def test_a_minted_run_keeps_its_evidence_private_under_a_permissive_umask(short_checkout):
+    """AC-4 evidence rules: ``.verify/<run-id>/`` is 0700 at creation and its files 0600.
+
+    The id is the one the entry point mints, in a checkout whose path length the
+    fixture fixed. A deep worktree cannot fit a minted id, and a supplied
+    ``--run-id`` would not exercise the minting this test is about.
+    """
+    result = skill_in(short_checkout, "launch", umask=0)
     assert result.returncode == 0, result.stderr
     body = report(result)
     run_id = body["run_id"]
     assert re.fullmatch(r"\d{8}t\d{6}z-[0-9a-f]{6}", run_id)
-    run_dir = EVIDENCE_ROOT / run_id
+    headroom = body["doctor"]["control_socket"]["headroom_bytes"]
+    assert 0 < headroom <= 64, "the room of a checkout whose path the fixture fixed"
+    run_dir = short_checkout / ".verify" / run_id
     assert mode(run_dir) == 0o700
     for name in ("manifest.json", "launch.json", "ready.json"):
         assert mode(run_dir / name) == 0o600
     assert mode(run_dir / "ctl") == 0o700, "the control socket is owner-only too"
-    assert record(run_id, "manifest.json")["owner"]["uid"] == os.getuid()
+    assert json.loads((run_dir / "manifest.json").read_text())["owner"]["uid"] == os.getuid()
     assert body["evidence_dir"] == f".verify/{run_id}"
-    assert skill("cleanup", "--run-id", run_id).returncode == 0
+    assert skill_in(short_checkout, "cleanup", "--run-id", run_id).returncode == 0
 
 
 @pytest.mark.parametrize("bad", ["../escape", "SHORT", "x", "a" * 80, "has/slash", "has.dot"])
