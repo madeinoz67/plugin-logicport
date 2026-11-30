@@ -608,12 +608,12 @@ def remove_checkout(root: Path) -> None:
 
 @pytest.fixture(scope="module", autouse=True)
 def launch_checkout():
-    """Every launch, drive and cleanup of this module runs from one short checkout.
+    """The module's runs launch from one short checkout, whatever depth this suite's own sits at.
 
     A run binds its control socket at ``<checkout>/.verify/<run-id>/ctl``, and
-    the path must fit 100 bytes. The checkout this suite lives in can sit at
-    any depth an agent worktree reaches, so the module copies the skill bytes
-    to a unique 24-byte path and drives them there. The tests that need a
+    the path must fit 100 bytes. The checkout this suite lives in can be as
+    deep as an agent worktree, so the module copies the skill bytes to a
+    unique 24-byte path and drives them there. The tests that need a
     geometry of their own take a ``short_checkout``.
     """
     root = make_checkout()
