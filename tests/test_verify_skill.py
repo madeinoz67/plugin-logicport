@@ -8,6 +8,10 @@ host through an internal setter. Where a test needs a tampered or live
 environment it puts a ``sitecustomize`` on ``PYTHONPATH``; the command line
 never changes.
 
+A run binds its control socket under its checkout, and that path must fit
+100 bytes. The runs therefore launch from a short checkout of their own
+(``launch_checkout``), whatever depth this suite's own checkout sits at.
+
 The LogicPort is real hardware. Nothing here opens, probes or enumerates a
 device. The only device-open attempts are the tripwire control's synthetic
 ones, and the harness must refuse them inside its own instance.
@@ -36,11 +40,17 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 SKILL = ROOT / ".claude" / "skills" / "verify-logicport"
-ENTRY = SKILL / "helpers" / "verify_logicport.py"
+#: Where the entry point sits inside a checkout.
+ENTRY_PATH = SKILL.relative_to(ROOT) / "helpers" / "verify_logicport.py"
 FIXTURE = SKILL / "fixtures" / "capture-read-samples.json"
-EVIDENCE_ROOT = ROOT / ".verify"
 MANIFEST = "manifest.json"
 TIMES = ("recorded_at", "created_at", "started_at")
+
+#: Where the suite drives the skill from: the checkout, its entry point and
+#: its evidence root. ``launch_checkout`` moves all three to a short checkout.
+CHECKOUT = ROOT
+ENTRY = ROOT / ENTRY_PATH
+EVIDENCE_ROOT = ROOT / ".verify"
 
 #: The whole option surface of the entry point. A provider or device would
 #: need an option, an environment variable or a config key to be selected.
@@ -126,20 +136,23 @@ sys.modules["pyftdi"] = types.ModuleType("pyftdi")
 """
 
 
-def skill(*args, env=None, stdin=None, umask=None):
-    """Run the entry point as an operator does, with ``--json``."""
-    environment = dict(os.environ)
-    environment.update(env or {})
-    result = subprocess.run(
-        [sys.executable, str(ENTRY), "--json", *args],
-        cwd=ROOT,
-        env=environment,
+def skill_in(checkout, *args, env=None, stdin=None, umask=None):
+    """The entry point of a checkout's copy of the skill bytes, run from that checkout."""
+    return subprocess.run(
+        [sys.executable, str(checkout / ENTRY_PATH), "--json", *args],
+        cwd=checkout,
+        env={**os.environ, **(env or {})},
         input=stdin,
         capture_output=True,
         text=True,
         timeout=120,
         **({"umask": umask} if umask is not None else {}),
     )
+
+
+def skill(*args, **kwargs):
+    """Run the entry point as an operator does, with ``--json``: from the launch checkout."""
+    result = skill_in(CHECKOUT, *args, **kwargs)
     if result.returncode != 0:
         assert result.stdout == "", "a failed command prints nothing to stdout"
     return result
@@ -213,7 +226,7 @@ def no_run_left_behind():
         if (EVIDENCE_ROOT / name / MANIFEST).is_file():
             subprocess.run(
                 [sys.executable, str(ENTRY), "cleanup", "--run-id", name],
-                cwd=ROOT,
+                cwd=CHECKOUT,
                 capture_output=True,
                 timeout=180,
             )
@@ -299,7 +312,8 @@ def test_doctor_exits_0_dispatches_no_request_and_reports_no_real_device_binding
 def run_plain(*args):
     """The entry point without ``--json``: what a person reads."""
     return subprocess.run(
-        [sys.executable, str(ENTRY), *args], cwd=ROOT, capture_output=True, text=True, timeout=120
+        [sys.executable, str(ENTRY), *args], cwd=CHECKOUT, capture_output=True, text=True,
+        timeout=120,
     )
 
 
@@ -504,8 +518,8 @@ def test_launch_reports_ready_only_after_open_and_the_static_identify(run_id):
     }
     launch = without_times(record(run_id, "launch.json"))
     headroom = launch["doctor"].pop("control_socket")["headroom_bytes"]
-    # Only the sign holds on every checkout: the room depends on its path length.
-    # The upper calibration runs where a fixture fixes that length, in the minted-run test.
+    # The room depends on the launch checkout's path. The boundary tests pin the
+    # number where a fixture fixes that length.
     assert headroom > 0
     assert launch == {
         "schema": 1,
@@ -555,16 +569,64 @@ def test_launch_reports_ready_only_after_open_and_the_static_identify(run_id):
     assert manifest["child"]["state"] == "ready"
 
 
-def skill_in(checkout, *args, umask=None):
-    """The entry point of a checkout's own copy of the skill bytes, run from that checkout."""
-    return subprocess.run(
-        [sys.executable, str(checkout / ENTRY.relative_to(ROOT)), "--json", *args],
-        cwd=checkout,
-        capture_output=True,
-        text=True,
-        timeout=120,
-        **({"umask": umask} if umask is not None else {}),
+def socket_path(checkout, run_id):
+    """The control socket a run binds under ``checkout``, as the bytes the kernel must fit."""
+    return os.fsencode(f"{checkout}/.verify/{run_id}/ctl")
+
+
+def make_checkout() -> Path:
+    """A unique path 24 bytes long that holds this checkout's skill bytes as a checkout.
+
+    The copy carries ``pyproject.toml`` and the skill. ``src/logicport_plugin``
+    is a symlink to this checkout's, because the adapter is imported from this
+    checkout's environment and the harness refuses another checkout's.
+    """
+    base = Path("/tmp").resolve()
+    name = ("lp" + uuid.uuid4().hex[:6]).ljust(23 - len(str(base)), "-")
+    root = base / name
+    root.mkdir()
+    shutil.copytree(
+        SKILL, root / SKILL.relative_to(ROOT), ignore=shutil.ignore_patterns("__pycache__")
     )
+    shutil.copy2(ROOT / "pyproject.toml", root / "pyproject.toml")
+    (root / "src").mkdir()
+    (root / "src" / "logicport_plugin").symlink_to(ROOT / "src" / "logicport_plugin")
+    return root
+
+
+def remove_checkout(root: Path) -> None:
+    """Take a checkout down through the public cleanup. A failure is reported, not buried.
+
+    A cleanup that refuses leaves the checkout where it is, with the run it
+    would not certify, and fails the test that owns the checkout.
+    """
+    for run in sorted((root / ".verify").glob("*")):
+        cleaned = skill_in(root, "cleanup", "--run-id", run.name)
+        assert cleaned.returncode == 0, f"cleanup of {run.name} in {root} refused:\n{cleaned.stderr}"
+    shutil.rmtree(root)
+
+
+@pytest.fixture(scope="module", autouse=True)
+def launch_checkout():
+    """Every launch, drive and cleanup of this module runs from one short checkout.
+
+    A run binds its control socket at ``<checkout>/.verify/<run-id>/ctl``, and
+    the path must fit 100 bytes. The checkout this suite lives in can sit at
+    any depth an agent worktree reaches, so the module copies the skill bytes
+    to a unique 24-byte path and drives them there. The tests that need a
+    geometry of their own take a ``short_checkout``.
+    """
+    root = make_checkout()
+    # The module's helpers read these names when they run.
+    module = sys.modules[__name__]
+    module.CHECKOUT, module.ENTRY = root, root / ENTRY_PATH
+    module.EVIDENCE_ROOT = root / ".verify"
+    try:
+        yield root
+    finally:
+        module.CHECKOUT, module.ENTRY = ROOT, ROOT / ENTRY_PATH
+        module.EVIDENCE_ROOT = ROOT / ".verify"
+        remove_checkout(root)
 
 
 @pytest.fixture
@@ -577,24 +639,11 @@ def short_checkout():
     of the longest legal run id, so the headroom's upper calibration is true
     only where the path is at least that long.
     """
-    base = Path("/tmp").resolve()
-    name = ("lp" + uuid.uuid4().hex[:6]).ljust(23 - len(str(base)), "-")
-    root = base / name
-    root.mkdir()
+    root = make_checkout()
     try:
-        shutil.copytree(
-            SKILL, root / SKILL.relative_to(ROOT), ignore=shutil.ignore_patterns("__pycache__")
-        )
-        shutil.copy2(ROOT / "pyproject.toml", root / "pyproject.toml")
-        (root / "src").mkdir()
-        # The adapter is imported from this checkout's environment, so the copy's
-        # file must be that same file: the harness refuses another checkout's.
-        (root / "src" / "logicport_plugin").symlink_to(ROOT / "src" / "logicport_plugin")
         yield root
     finally:
-        for run in sorted((root / ".verify").glob("*")):
-            skill_in(root, "cleanup", "--run-id", run.name)
-        shutil.rmtree(root, ignore_errors=True)
+        remove_checkout(root)
 
 
 def test_a_minted_run_keeps_its_evidence_private_under_a_permissive_umask(short_checkout):
@@ -619,6 +668,17 @@ def test_a_minted_run_keeps_its_evidence_private_under_a_permissive_umask(short_
     assert json.loads((run_dir / "manifest.json").read_text())["owner"]["uid"] == os.getuid()
     assert body["evidence_dir"] == f".verify/{run_id}"
     assert skill_in(short_checkout, "cleanup", "--run-id", run_id).returncode == 0
+
+
+def test_the_module_launches_from_a_checkout_with_room_for_a_minted_run():
+    """#21: the suite does not depend on its checkout's path length: its runs bind under a short one.
+
+    An 80-byte checkout has no room for a legal run id, so a launch there
+    refuses. CI's own checkout is short enough to hide that, so no other test
+    can tell if a launch moves back into the real checkout: this one goes red.
+    """
+    assert len(socket_path(EVIDENCE_ROOT.parent, "20260101t000000z-000000")) <= 100
+    assert EVIDENCE_ROOT != ROOT / ".verify", "the module launches from its own short checkout"
 
 
 @pytest.mark.parametrize("bad", ["../escape", "SHORT", "x", "a" * 80, "has/slash", "has.dot"])
@@ -1321,11 +1381,13 @@ def test_evidence_holds_allowlisted_fields_and_no_credential_from_the_environmen
     run_dir = EVIDENCE_ROOT / run_id
     files = sorted(entry for entry in run_dir.iterdir() if entry.suffix == ".json")
     assert len(files) == 8
-    text = "".join(entry.read_text() for entry in files) + "".join(outputs)
+    records = "".join(entry.read_text() for entry in files)
+    text = records + "".join(outputs)
     for name, value in PRIVATE.items():
         assert value not in text, f"{name} reached the evidence or the report"
         assert name not in text, f"the name {name} reached the evidence or the report"
-    assert str(ROOT) not in "".join(entry.read_text() for entry in files), "a local path"
+    assert str(CHECKOUT) not in records, "a local path"
+    assert str(ROOT) not in records, "a local path: the checkout the adapter was imported from"
     assert os.environ.get("HOME", "/nonexistent-home") not in text
     # The control's attempts and the capture coexist in one run, each accounted for.
     assert record(run_id, "capture.json")["tripwire"]["attempts"] == 4
@@ -1388,8 +1450,9 @@ def test_unknown_tripwire_state_fails_closed(tmp_path, body, reason):
 
 def test_evidence_root_stays_out_of_version_control():
     """The evidence lives under ``.verify/`` and git never lists it."""
-    created = not EVIDENCE_ROOT.exists()
-    probe = EVIDENCE_ROOT / "gitignore-probe" / "launch.json"
+    # The rule belongs to the real checkout: a launch checkout is no git repository.
+    created = not (ROOT / ".verify").exists()
+    probe = ROOT / ".verify" / "gitignore-probe" / "launch.json"
     probe.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
     probe.write_text("{}")
     try:
@@ -1400,7 +1463,7 @@ def test_evidence_root_stays_out_of_version_control():
             ["git", "status", "--porcelain"], cwd=ROOT, capture_output=True, text=True, check=True
         ).stdout
     finally:
-        shutil.rmtree(EVIDENCE_ROOT if created else probe.parent, ignore_errors=True)
+        shutil.rmtree(ROOT / ".verify" if created else probe.parent, ignore_errors=True)
     assert ignored.returncode == 0
     assert not any(".verify" in line for line in status.splitlines()), status
 
