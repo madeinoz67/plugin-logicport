@@ -43,6 +43,9 @@ DRIVE_TIMEOUT_S = 65.0
 EPILOG = """\
 exit codes: 0 passed, 1 refused or failed, 2 usage error
 a failed command prints nothing to stdout; with --json its report goes to stderr
+reads:   pyproject.toml, src/logicport_plugin/adapter.py, src/logicport_plugin/descriptor.json,
+         the fixture and the skill's own files under .claude/skills/verify-logicport/
+writes:  .verify/<run-id>/ only; the report's "files" names each file read and written
 network: none   external services: none
 docs: docs/adr/0011-verify-logicport.md
 support: https://github.com/madeinoz67/plugin-logicport/issues

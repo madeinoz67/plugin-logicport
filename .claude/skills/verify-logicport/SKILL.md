@@ -161,6 +161,14 @@ A tripwire that is not first, or that a driver preceded, is `unknown`, and every
 
 A refusal names a stable code, and its fix under `fix`. The full list is `REFUSAL_FIXES` in `helpers/verify_support.py`.
 
+## Report
+
+When the run ends, report three things, and nothing else as proof:
+
+- What ran: the commands, their exit codes, the run id and the commit you verified.
+- What was checked: the `status` of each step, `device_open_attempts`, and `run.attempts` from the cleanup.
+- What was not proven: the known problems on the feature pages that apply, and every feature you did not drive.
+
 ## Known limits
 
 - macOS and Linux only: the instance lock and the control socket need `flock` and a Unix socket on a local filesystem.
