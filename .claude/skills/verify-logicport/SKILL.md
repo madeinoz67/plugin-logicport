@@ -142,6 +142,21 @@ Cleanup acts only on a run it can attribute, and it never signals:
 
 Those four functions are the only places in the SDK that load a device driver, and no handle or enumeration exists without that load, however a caller holds the function. `tests/test_verify_skill.py` checks both halves of that claim against the installed SDK's source.
 
+### Coverage boundary
+
+The tripwire covers **import-mediated device access in the pinned SDK**: a device open whose driver the SDK loads by importing `pyftdi`, `serial` or `usb`. Two device opens sit outside that fence, and neither exists in the pinned SDK 0.24.0:
+
+- a device open that never imports a driver — a raw device-path open through `os.open` or `ctypes`;
+- an unguarded driver library loaded dynamically, outside the three guarded roots.
+
+Security verified the pinned 0.24.0 source before this skill shipped: it opens no `/dev` path, uses no `ctypes`, and reaches no other driver library, and its one dynamic import (`session.py:866`) is off the harness path. The fence is therefore complete for the pinned, reviewed SDK — which is what this skill promises.
+
+Security's trust boundary, verbatim:
+
+> The checkout's own bytes (the skill lives in the repo it verifies — review is the control), the pinned SDK 0.24.0 source, the interpreter/uv environment, and the local account boundary. The tripwire is anti-accident containment for the pinned reviewed SDK, not anti-forgery: it does not see no-import device access, ctypes, unguarded driver roots, or processes outside the two harness processes.
+
+In one line: the tripwire is **anti-accident containment for the pinned, reviewed SDK, not anti-forgery**. It covers import-mediated device access only; a future SDK that opened a device without importing a guarded driver would not be caught by it. An SDK upgrade that moves or adds a driver load turns `test_the_tripwire_covers_every_device_driver_load_in_the_pinned_sdk` red until the tripwire is re-reviewed.
+
 A tripwire that is not first, or that a driver preceded, is `unknown`, and every command fails on it.
 
 ## Helpers
