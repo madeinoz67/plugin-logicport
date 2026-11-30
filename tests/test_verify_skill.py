@@ -634,10 +634,10 @@ def short_checkout():
     """This checkout's skill bytes at a path 24 bytes long, so a run id's room is known.
 
     The room a run id has depends on the length of the checkout's path. A minted
-    id is 23 characters: from a path of 66 bytes or more the default launch
-    refuses. From a path under 24 bytes the room is more than the 64 characters
-    of the longest legal run id, so the headroom's upper calibration is true
-    only where the path is at least that long.
+    id is 23 characters: from a path of 65 bytes the default launch refuses.
+    From a path under 23 bytes the room is more than the 64 characters of the
+    longest legal run id, so the headroom's upper calibration is true only
+    where the path is at least that long.
     """
     root = make_checkout()
     try:
