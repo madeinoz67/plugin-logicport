@@ -711,8 +711,14 @@ def test_the_module_launches_from_a_checkout_with_room_for_a_minted_run():
     refuses. CI's own checkout is short enough to hide that, so no other test
     can tell if a launch moves back into the real checkout: this one goes red.
     """
-    assert len(socket_path(EVIDENCE_ROOT.parent, "20260101t000000z-000000")) <= 100
-    assert EVIDENCE_ROOT != ROOT / ".verify", "the module launches from its own short checkout"
+    result = skill("launch")
+    assert result.returncode == 0, result.stderr
+    run_id = report(result)["run_id"]
+    socket = EVIDENCE_ROOT / run_id / "ctl"
+    assert stat.S_ISSOCK(socket.lstat().st_mode), "a minted launch bound its control socket"
+    assert len(os.fsencode(str(socket))) <= 100
+    assert not EVIDENCE_ROOT.is_relative_to(ROOT), "the runs bind outside the real checkout"
+    assert skill("cleanup", "--run-id", run_id).returncode == 0
 
 
 @pytest.mark.parametrize("bad", ["../escape", "SHORT", "x", "a" * 80, "has/slash", "has.dot"])
