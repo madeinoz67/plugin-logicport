@@ -19,10 +19,10 @@ The suite in `tests/` proves the internals. This skill proves one path a QA lane
 
 ## Launch
 
-From the root of the checkout under test, once per checkout:
+From the root of the checkout under test, once per checkout. Both extras: the skill needs `test`, and the two gates need `lint`:
 
 ```sh
-uv sync --extra test
+uv sync --extra test --extra lint
 uv run python .claude/skills/verify-logicport/helpers/verify_logicport.py doctor
 ```
 

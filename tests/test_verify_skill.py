@@ -39,6 +39,7 @@ SKILL = ROOT / ".claude" / "skills" / "verify-logicport"
 ENTRY = SKILL / "helpers" / "verify_logicport.py"
 FIXTURE = SKILL / "fixtures" / "capture-read-samples.json"
 EVIDENCE_ROOT = ROOT / ".verify"
+MANIFEST = "manifest.json"
 TIMES = ("recorded_at", "created_at", "started_at")
 
 #: The whole option surface of the entry point. A provider or device would
@@ -176,19 +177,11 @@ def evidence_entries():
     return sorted(entry.name for entry in EVIDENCE_ROOT.iterdir()) if EVIDENCE_ROOT.exists() else []
 
 
-@pytest.fixture
-def run_id():
-    """A run id private to one test; its leftovers are removed afterwards."""
-    value = f"t-{uuid.uuid4().hex[:12]}"
-    yield value
-    for pid in instance_pids(value):
-        os.kill(pid, signal.SIGKILL)
-        wait_for_exit(pid)
-    shutil.rmtree(EVIDENCE_ROOT / value, ignore_errors=True)
+def instance_pids(run_id=None):
+    """The instance processes this checkout started, read from the process table.
 
-
-def instance_pids(value):
-    """The instance processes serving ``value``, read from the process table."""
+    With ``run_id``, only the one serving that run.
+    """
     table = subprocess.run(
         ["ps", "-axo", "pid=,command="], capture_output=True, text=True, check=True
     ).stdout
@@ -199,10 +192,41 @@ def instance_pids(value):
         if (
             words[:1] == [sys.executable]
             and any(word.endswith("/verify_instance.py") for word in words[1:3])
-            and f"--run-id {value}" in command
+            and (run_id is None or f"--run-id {run_id}" in command)
         ):
             pids.append(int(pid))
     return pids
+
+
+@pytest.fixture(autouse=True)
+def no_run_left_behind():
+    """Every test leaves no run directory and no instance behind it, whatever it asserts.
+
+    The public cleanup stops an instance a failing test left serving. The
+    process table is the last check: an instance outlives its run directory
+    when a test removes the directory itself.
+    """
+    runs, instances = set(evidence_entries()), set(instance_pids())
+    yield
+    for name in sorted(set(evidence_entries()) - runs):
+        if (EVIDENCE_ROOT / name / MANIFEST).is_file():
+            subprocess.run(
+                [sys.executable, str(ENTRY), "cleanup", "--run-id", name],
+                cwd=ROOT,
+                capture_output=True,
+                timeout=180,
+            )
+        shutil.rmtree(EVIDENCE_ROOT / name, ignore_errors=True)
+    strays = sorted(set(instance_pids()) - instances)
+    for pid in strays:
+        os.kill(pid, signal.SIGKILL)
+    assert not strays, f"instances left running: {strays}"
+
+
+@pytest.fixture
+def run_id():
+    """A run id private to one test."""
+    return f"t-{uuid.uuid4().hex[:12]}"
 
 
 def wait_for_exit(pid, timeout=10.0):
@@ -530,24 +554,19 @@ def test_launch_reports_ready_only_after_open_and_the_static_identify(run_id):
 
 def test_a_minted_run_keeps_its_evidence_private_under_a_permissive_umask():
     """AC-4 evidence rules: ``.verify/<run-id>/`` is 0700 at creation and its files 0600."""
-    before = evidence_entries()
-    try:
-        result = skill("launch", umask=0)
-        assert result.returncode == 0, result.stderr
-        body = report(result)
-        run_id = body["run_id"]
-        assert re.fullmatch(r"\d{8}t\d{6}z-[0-9a-f]{6}", run_id)
-        run_dir = EVIDENCE_ROOT / run_id
-        assert mode(run_dir) == 0o700
-        for name in ("manifest.json", "launch.json", "ready.json"):
-            assert mode(run_dir / name) == 0o600
-        assert mode(run_dir / "ctl") == 0o700, "the control socket is owner-only too"
-        assert record(run_id, "manifest.json")["owner"]["uid"] == os.getuid()
-        assert body["evidence_dir"] == f".verify/{run_id}"
-        assert skill("cleanup", "--run-id", run_id).returncode == 0
-    finally:
-        for name in set(evidence_entries()) - set(before):
-            shutil.rmtree(EVIDENCE_ROOT / name, ignore_errors=True)
+    result = skill("launch", umask=0)
+    assert result.returncode == 0, result.stderr
+    body = report(result)
+    run_id = body["run_id"]
+    assert re.fullmatch(r"\d{8}t\d{6}z-[0-9a-f]{6}", run_id)
+    run_dir = EVIDENCE_ROOT / run_id
+    assert mode(run_dir) == 0o700
+    for name in ("manifest.json", "launch.json", "ready.json"):
+        assert mode(run_dir / name) == 0o600
+    assert mode(run_dir / "ctl") == 0o700, "the control socket is owner-only too"
+    assert record(run_id, "manifest.json")["owner"]["uid"] == os.getuid()
+    assert body["evidence_dir"] == f".verify/{run_id}"
+    assert skill("cleanup", "--run-id", run_id).returncode == 0
 
 
 @pytest.mark.parametrize("bad", ["../escape", "SHORT", "x", "a" * 80, "has/slash", "has.dot"])
