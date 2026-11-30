@@ -670,6 +670,40 @@ def test_a_minted_run_keeps_its_evidence_private_under_a_permissive_umask(short_
     assert skill_in(short_checkout, "cleanup", "--run-id", run_id).returncode == 0
 
 
+def test_a_run_id_as_long_as_the_headroom_binds_a_path_of_exactly_100_bytes(short_checkout):
+    """AC-3 (#21): ``headroom_bytes`` counts both separators around the run id.
+
+    An id as long as the reported room binds a control socket of exactly 100
+    bytes, the stated budget.
+    """
+    room = 100 - len(socket_path(short_checkout, ""))
+    run_id = "b" * room
+    result = skill_in(short_checkout, "launch", "--run-id", run_id)
+    assert result.returncode == 0, result.stderr
+    assert report(result)["doctor"]["control_socket"]["headroom_bytes"] == room
+    socket = short_checkout / ".verify" / run_id / "ctl"
+    assert len(os.fsencode(str(socket))) == 100
+    assert stat.S_ISSOCK(socket.lstat().st_mode), "the instance bound it"
+    assert skill_in(short_checkout, "cleanup", "--run-id", run_id).returncode == 0
+
+
+def test_a_run_id_one_byte_past_the_headroom_is_refused_before_anything_starts(short_checkout):
+    """AC-4 (#21): one byte over is a clean refusal, where the kernel would still bind.
+
+    macOS takes 103 bytes of socket path and Linux 107, so a launch that asked
+    only the kernel would start here. The refusal comes first: no run
+    directory, no socket and no child.
+    """
+    room = 100 - len(socket_path(short_checkout, ""))
+    run_id = "b" * (room + 1)
+    body = refused(
+        skill_in(short_checkout, "launch", "--run-id", run_id), "control_socket_path_too_long"
+    )
+    assert body["child_started"] is False
+    assert not (short_checkout / ".verify" / run_id).exists()
+    assert instance_pids(run_id) == []
+
+
 def test_the_module_launches_from_a_checkout_with_room_for_a_minted_run():
     """#21: the suite does not depend on its checkout's path length: its runs bind under a short one.
 
