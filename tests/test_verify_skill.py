@@ -881,7 +881,12 @@ def test_the_tripwire_control_runs_once_per_run(run_id):
     ],
 )
 def test_a_run_whose_tripwire_records_cannot_be_read_fails_cleanup(run_id, tamper):
-    """Unknown fails: the instance is still stopped, the evidence kept, the run not certified."""
+    """Unknown fails: the instance is still stopped, the evidence kept, the run not certified.
+
+    PIN (issue #16): not red-then-green evidence. The `record-reports-unknown`
+    param guards behaviour that already held when this test was written, so the
+    test pins it; it is killed only by mutation M22 (recorded in PR #13).
+    """
     pid = launched(run_id)["child"]["pid"]
     path = EVIDENCE_ROOT / run_id / "launch.json"
     if tamper == "unlink":
@@ -1078,7 +1083,12 @@ def test_drive_refuses_a_run_whose_instance_is_not_serving(run_id):
 
 @pytest.mark.parametrize("name", ["capture.json", "drive.json"])
 def test_a_run_whose_capture_records_report_an_unknown_tripwire_fails_cleanup(run_id, name):
-    """The capture's own records join the verdict, not only the launch and the close."""
+    """The capture's own records join the verdict, not only the launch and the close.
+
+    PIN (issue #16): not red-then-green evidence. It guards behaviour that
+    already held when this test was written, so it pins it; it is killed only
+    by mutation M26 (recorded in PR #13).
+    """
     launched(run_id)
     driven(run_id)
     path = EVIDENCE_ROOT / run_id / name
@@ -1158,6 +1168,10 @@ def test_the_tripwire_covers_every_device_driver_load_in_the_pinned_sdk():
     and the tripwire guards the roots those four load. Both halves are
     pinned here: an SDK upgrade that moves or adds a driver load, or any
     other new import, turns this red until the tripwire is re-reviewed.
+
+    PIN (issue #16): not red-then-green evidence. It guards behaviour that
+    already held when this test was written, so it pins it; it is killed only
+    by mutation M29 (recorded in PR #13).
     """
     from importlib.metadata import distribution
 
