@@ -1,0 +1,71 @@
+{
+  "schema": 1,
+  "name": "capture-read-samples",
+  "author": "Stephen Eaton",
+  "note": "Synthetic capture for the verify-logicport harness (ADR 0011). The conversation is the read_samples demo the adapter tests pin: trigger position 0, 8 columns, one run column of 5. It is authored to the wire grammar; it is not a recording of hardware. Each exchange is [expected transaction, scripted response]; bytes are lowercase hex.",
+  "request": {
+    "operation_id": "verify-capture-1",
+    "verb": "invoke",
+    "arguments": {
+      "action_id": "read_samples",
+      "input": {"column_count": 8, "trigger_word": 0}
+    }
+  },
+  "exchanges": [
+    [{"kind": "ftdi_control", "op": "purge", "queue": "rx"}, {}],
+    [{"kind": "stream_send", "data": "c20a000400"}, {}],
+    [{"kind": "stream_receive", "max_bytes": 8, "termination": "lf", "exact_bytes": 8}, {"data": "c20060000000e0e0"}],
+
+    [{"kind": "ftdi_control", "op": "purge", "queue": "rx"}, {}],
+    [{"kind": "stream_send", "data": "c202010400"}, {}],
+    [{"kind": "stream_receive", "max_bytes": 8, "termination": "lf", "exact_bytes": 8}, {"data": "c200610000000000"}],
+
+    [{"kind": "ftdi_control", "op": "purge", "queue": "rx"}, {}],
+    [{"kind": "stream_send", "data": "c201200400"}, {}],
+    [{"kind": "stream_receive", "max_bytes": 8, "termination": "lf", "exact_bytes": 8}, {"data": "c2006200ffffffff"}],
+
+    [{"kind": "ftdi_control", "op": "purge", "queue": "rx"}, {}],
+    [{"kind": "stream_send", "data": "c201300400"}, {}],
+    [{"kind": "stream_receive", "max_bytes": 8, "termination": "lf", "exact_bytes": 8}, {"data": "c20063000f0f0f0f"}],
+
+    [{"kind": "ftdi_control", "op": "purge", "queue": "rx"}, {}],
+    [{"kind": "stream_send", "data": "c201400400"}, {}],
+    [{"kind": "stream_receive", "max_bytes": 8, "termination": "lf", "exact_bytes": 8}, {"data": "c200640000000000"}],
+
+    [{"kind": "ftdi_control", "op": "purge", "queue": "rx"}, {}],
+    [{"kind": "stream_send", "data": "c201900400"}, {}],
+    [{"kind": "stream_receive", "max_bytes": 8, "termination": "lf", "exact_bytes": 8}, {"data": "c200650000000000"}],
+
+    [{"kind": "ftdi_control", "op": "purge", "queue": "rx"}, {}],
+    [{"kind": "stream_send", "data": "c202050400"}, {}],
+    [{"kind": "stream_receive", "max_bytes": 8, "termination": "lf", "exact_bytes": 8}, {"data": "c200660005050505"}],
+
+    [{"kind": "ftdi_control", "op": "purge", "queue": "rx"}, {}],
+    [{"kind": "stream_send", "data": "c201240400"}, {}],
+    [{"kind": "stream_receive", "max_bytes": 8, "termination": "lf", "exact_bytes": 8}, {"data": "c2006700005a5a5a"}],
+
+    [{"kind": "ftdi_control", "op": "purge", "queue": "rx"}, {}],
+    [{"kind": "stream_send", "data": "c201340400"}, {}],
+    [{"kind": "stream_receive", "max_bytes": 8, "termination": "lf", "exact_bytes": 8}, {"data": "c200680000000000"}],
+
+    [{"kind": "ftdi_control", "op": "purge", "queue": "rx"}, {}],
+    [{"kind": "stream_send", "data": "c201440400"}, {}],
+    [{"kind": "stream_receive", "max_bytes": 8, "termination": "lf", "exact_bytes": 8}, {"data": "c200690000ffffff"}],
+
+    [{"kind": "ftdi_control", "op": "purge", "queue": "rx"}, {}],
+    [{"kind": "stream_send", "data": "c201940400"}, {}],
+    [{"kind": "stream_receive", "max_bytes": 8, "termination": "lf", "exact_bytes": 8}, {"data": "c2006a0008000000"}]
+  ],
+  "expected": {
+    "status": "ok",
+    "result": {
+      "column_count": 8,
+      "page_base": 1,
+      "trigger_position": 0,
+      "columns": [17178820863, 17178820863, 17178820863, 12901656058, 17178820863, 12901656058, 17178820863, 12901656058],
+      "runs": [0, 5, 0, 0, 0, 0, 0, 0],
+      "total_samples": 12,
+      "trigger_column": 0
+    }
+  }
+}

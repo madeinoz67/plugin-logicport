@@ -25,3 +25,6 @@ docs/plans/
 
 # standalone capture library runtime state — never commit
 captures/
+
+# verify-logicport evidence runs (ADR 0011) — owner-only, never commit
+.verify/
