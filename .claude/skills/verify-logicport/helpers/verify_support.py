@@ -931,6 +931,12 @@ def process_gone(pid: int, timeout: float) -> bool:
             ["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True
         )
         if table.returncode != 0:
+            # The pid can leave the table between the two probes, so a ps
+            # miss is not evidence of death: re-ask the authority (#19).
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return True
             return False
         if not table.stdout.strip() or table.stdout.strip().startswith("Z"):
             return True
