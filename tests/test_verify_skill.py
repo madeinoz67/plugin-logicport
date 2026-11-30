@@ -13,12 +13,14 @@ device. The only device-open attempts are the tripwire control's synthetic
 ones, and the harness must refuse them inside its own instance.
 """
 
+import ast
 import fcntl
 import hashlib
 import importlib.util
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import stat
@@ -297,12 +299,13 @@ def test_plain_output_keeps_data_on_stdout_and_a_refusal_on_stderr(tmp_path):
 @pytest.mark.parametrize("typed", ["doctro", "doct", "--js doctor"])
 def test_an_unknown_command_is_never_guessed(typed):
     """A near miss is suggested, a prefix or an abbreviated flag is refused; nothing runs."""
+    before = evidence_entries()
     result = run_plain(*typed.split())
     assert result.returncode == 2
     assert result.stdout == ""
     if typed == "doctro":
         assert "did you mean 'doctor'? nothing was run" in result.stderr
-    assert evidence_entries() == []
+    assert evidence_entries() == before
 
 
 @pytest.mark.parametrize("command", ["doctor", "launch"])
@@ -549,9 +552,10 @@ def test_a_minted_run_keeps_its_evidence_private_under_a_permissive_umask():
 
 @pytest.mark.parametrize("bad", ["../escape", "SHORT", "x", "a" * 80, "has/slash", "has.dot"])
 def test_a_run_id_that_is_not_a_plain_name_is_refused(bad):
+    before = evidence_entries()
     body = refused(skill("launch", "--run-id", bad), "run_id_invalid")
     assert body["child_started"] is False
-    assert evidence_entries() == []
+    assert evidence_entries() == before
 
 
 def test_launch_refuses_to_start_a_second_instance_for_a_run(run_id):
@@ -1015,6 +1019,185 @@ def test_a_run_whose_capture_records_report_an_unknown_tripwire_fails_cleanup(ru
     assert report(result)["refusal"] == "tripwire_state_unknown"
     assert instance_pids(run_id) == []
     assert record(run_id, "cleanup.json")["status"] == "failed"
+
+
+#: The non-stdlib import roots of the three packages of the pinned SDK, as
+#: installed. A new one after an SDK upgrade is a re-review of the tripwire's
+#: coverage, not a line to add quietly: the device drivers among them are the
+#: ones the tripwire must guard.
+KNOWN_SDK_IMPORTS = {
+    "click",
+    "copier",
+    "cryptography",
+    "fastapi",
+    "fastmcp",
+    "jinja2",
+    "jsonschema",
+    "markupsafe",
+    "playwright",
+    "pytest",
+    "referencing",
+    "rich",
+    "starlette",
+    "uvicorn",
+}
+#: The three packages of the pinned SDK, by the distribution that installs each.
+SDK_PACKAGES = {
+    "benchweave_sdk": "benchweave-sdk",
+    "benchweave_sdk_server": "benchweave-sdk",
+    "benchweave_ui_html": "benchweave-ui-html",
+}
+DRIVER_LOAD_SITES = {
+    "benchweave_sdk_server/ftdi.py:_require_backend",
+    "benchweave_sdk_server/ftdi.py:_pyftdi_enumerate_urls",
+    "benchweave_sdk_server/serial.py:open_serial_port",
+    "benchweave_sdk_server/serial.py:_pyserial_enumerate",
+}
+FUNCTION = (ast.FunctionDef, ast.AsyncFunctionDef)
+
+
+def outside_imports(tree):
+    """(imported root, enclosing function) for each import that is not stdlib or the SDK's own.
+
+    A static read of the installed source: nothing is imported or executed.
+    """
+    parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+    stdlib = set(sys.stdlib_module_names)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            names = [alias.name for alias in node.names]
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+            names = [node.module]
+        else:
+            continue
+        holder = node
+        while holder in parents and not isinstance(holder, FUNCTION):
+            holder = parents[holder]
+        scope = holder.name if isinstance(holder, FUNCTION) else "<module>"
+        for name in names:
+            root = name.partition(".")[0]
+            if root not in stdlib and not root.startswith("benchweave_"):
+                yield root, scope
+
+
+def test_the_tripwire_covers_every_device_driver_load_in_the_pinned_sdk():
+    """The boundary claim, checked against the installed SDK's source.
+
+    A device driver is loaded in exactly four functions of the pinned SDK,
+    and the tripwire guards the roots those four load. Both halves are
+    pinned here: an SDK upgrade that moves or adds a driver load, or any
+    other new import, turns this red until the tripwire is re-reviewed.
+    """
+    from importlib.metadata import distribution
+
+    guarded = set(report(skill("doctor"))["tripwire"]["guarded"])
+    found, sites = set(), set()
+    for package, distribution_name in SDK_PACKAGES.items():
+        installed = Path(str(distribution(distribution_name).locate_file(package)))
+        for path in sorted(installed.rglob("*.py")):
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+            for root, scope in outside_imports(tree):
+                found.add(root)
+                if root in guarded:
+                    sites.add(f"{package}/{path.relative_to(installed)}:{scope}")
+    assert found == set(KNOWN_SDK_IMPORTS) | {"pyftdi", "serial"}, found
+    assert sites == DRIVER_LOAD_SITES, sites
+    assert {"pyftdi", "serial"} <= guarded
+
+
+#: The four user-facing features the issue names, and the H2s each page carries.
+FEATURES = ("adapter", "capture", "descriptor", "plugin-ui")
+PAGE_SECTIONS = ("Sub-features", "Path to the feature", "Driving it", "Known problems")
+ENTRY_COMMAND = "uv run python .claude/skills/verify-logicport/helpers/verify_logicport.py"
+
+
+def sections(text):
+    """The H2 sections of a page: title to body."""
+    parts = re.split(r"^## (.+)$", text, flags=re.M)
+    return dict(zip(parts[1::2], parts[2::2]))
+
+
+def named_paths(text):
+    """Every repository path a page names in backticks."""
+    return re.findall(r"`((?:src|tests|docs|\.claude)/[^`\s*<>{}]+)`", text)
+
+
+def skill_commands(text):
+    return re.findall(r"verify_logicport\.py(?: --json)? ([a-z-]+)", text)
+
+
+def test_the_skill_registers_with_valid_front_matter():
+    """AC-5: without front matter Claude Code does not register the skill."""
+    text = (SKILL / "SKILL.md").read_text()
+    match = re.match(r"---\n(.*?)\n---\n", text, re.S)
+    assert match, "SKILL.md opens with YAML front matter"
+    front = dict(line.split(": ", 1) for line in match.group(1).splitlines())
+    assert set(front) == {"name", "description"}
+    assert front["name"] == SKILL.name
+    assert re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", front["name"]) and len(front["name"]) <= 64
+    assert 0 < len(front["description"]) <= 1024
+    for word in ("LogicPort", "fixture", "device"):
+        assert word in front["description"]
+    try:
+        import yaml  # PyYAML rides in the venv with the pinned SDK's server extra
+    except ImportError:
+        yaml = None
+    if yaml is not None:
+        assert yaml.safe_load(match.group(1)) == front, "the front matter is valid YAML"
+    assert len(text.splitlines()) < 500
+
+
+def test_the_skill_doc_carries_its_parts_and_names_only_real_paths_and_commands():
+    """The pstack shape: Launch, Doctor, Drive, Evidence, Cleanup, Helpers, and the feature map."""
+    text = (SKILL / "SKILL.md").read_text()
+    body = sections(text)
+    for title in ("Launch", "Doctor", "Drive", "Evidence", "Cleanup", "Helpers", "Feature map"):
+        assert title in body and body[title].strip(), f"SKILL.md lacks the {title} section"
+    assert ENTRY_COMMAND in text, "the helper's invocation is shown"
+    assert set(skill_commands(text)) == set(OPTIONS) - {""}, "every command is documented"
+    for path in named_paths(text):
+        assert (ROOT / path).exists(), f"SKILL.md names {path}"
+    for word in ("0700", ".verify/<run-id>/", "real hardware", "device_open_attempts"):
+        assert word in text, word
+
+
+def test_the_feature_index_lists_the_four_features():
+    pages = sorted(page.name for page in (SKILL / "features").iterdir())
+    assert pages == ["README.md", *(f"{feature}.md" for feature in FEATURES)]
+    index = (SKILL / "features" / "README.md").read_text()
+    for feature in FEATURES:
+        assert f"]({feature}.md)" in index
+    for path in named_paths(index):
+        assert (ROOT / path).exists(), f"the index names {path}"
+
+
+@pytest.mark.parametrize("feature", FEATURES)
+def test_each_feature_page_has_its_sub_features_path_drive_steps_and_known_problems(feature):
+    """AC-5: one page per feature, each answering what it is, where it lives, how to drive it."""
+    page = (SKILL / "features" / f"{feature}.md").read_text()
+    body = sections(page)
+    for title in PAGE_SECTIONS:
+        assert title in body and body[title].strip(), f"{feature}.md lacks '{title}'"
+    assert body["Sub-features"].count("- **") >= 2, "a page names at least two sub-features"
+    assert "```sh" in body["Driving it"], "the drive steps are commands"
+    assert "- " in body["Known problems"], "a page names what is not proven"
+    for path in named_paths(page):
+        assert (ROOT / path).exists(), f"{feature}.md names {path}"
+    for command in skill_commands(page):
+        assert command in OPTIONS and command, f"{feature}.md shows an unknown command {command}"
+
+
+@pytest.mark.parametrize("feature", ["descriptor", "plugin-ui"])
+def test_the_offline_drive_commands_on_a_feature_page_pass(feature):
+    """The SDK checks a page shows are real: each one runs offline and exits 0."""
+    page = (SKILL / "features" / f"{feature}.md").read_text()
+    commands = re.findall(r"^(uv run benchweave-sdk [^\n`]+)$", page, re.M)
+    assert len(commands) >= 2
+    for command in commands:
+        result = subprocess.run(
+            shlex.split(command), cwd=ROOT, capture_output=True, text=True, timeout=120
+        )
+        assert result.returncode == 0, f"{command}\n{result.stdout}{result.stderr}"
 
 
 def test_launch_reads_the_fixture_from_stdin(run_id):
