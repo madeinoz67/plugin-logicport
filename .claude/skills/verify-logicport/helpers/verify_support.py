@@ -432,9 +432,15 @@ def require_no_live_host() -> None:
 
 
 def socket_headroom() -> int:
-    """The longest run id whose control socket path still fits beside ``.verify``."""
-    prefix = os.fsencode(str(repo_root() / EVIDENCE_ROOT / ""))
-    return SOCKET_PATH_LIMIT - len(prefix) - len(CONTROL_SOCKET) - len(os.fsencode("/"))
+    """The longest run id, in bytes, whose control socket path fits the budget.
+
+    The path is ``<checkout>/.verify/<run-id>/ctl``, measured with the run id
+    empty. Both separators around the slot count: an id of exactly this
+    length binds a path of ``SOCKET_PATH_LIMIT`` bytes.
+    """
+    # The separators are spelled out: pathlib drops an empty path segment.
+    prefix = os.fsencode(f"{repo_root() / EVIDENCE_ROOT}/")
+    return SOCKET_PATH_LIMIT - len(prefix) - len(os.fsencode("/")) - len(CONTROL_SOCKET)
 
 
 def adapter_entry() -> str:
@@ -796,8 +802,8 @@ def check_run_id(run_id: str) -> None:
     if not _RUN_ID.fullmatch(run_id):
         raise Refusal("run_id_invalid")
     headroom = socket_headroom()
-    if len(run_id) > headroom:
-        raise Refusal("control_socket_path_too_long", f"at most {headroom} characters fit here")
+    if len(os.fsencode(run_id)) > headroom:
+        raise Refusal("control_socket_path_too_long", f"at most {headroom} bytes fit here")
 
 
 def _require_private(directory: Path) -> None:
