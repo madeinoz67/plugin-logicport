@@ -686,16 +686,17 @@ def test_configure_fpga_requires_a_path():
     asyncio.run(run())
 
 
-def _synthetic_ccf(tmp_path, slot_len=4096):
-    """A minimal valid-shaped .ccf: nine XOR'd header fields and one
-    slot 0 of ``slot_len`` bytes. The digest gate is patched open for the
-    tests that need the action's live path — the gate itself stays pinned
-    against the real constant by test_configure_fpga_refuses_bad_digest."""
+def _synthetic_ccf(tmp_path, slot_len=8208):
+    """A minimal valid-shaped .ccf: nine XOR'd header fields, slot 7 of
+    ``slot_len`` bytes. The default clears image_for_load's two-page
+    minimum (8208 = 513*16, two full 4096-byte pages plus a 16-byte
+    tail). The digest gate is patched open for the tests that need the
+    action's live path — the gate itself stays pinned against the real
+    constant by test_configure_fpga_refuses_bad_digest."""
     import hashlib
 
     # The sized slot sits at index 7 — the adapter's default image. Filler
-    # slots carry the parser's minimum (16 bytes) since zero is refused;
-    # the whole body = 7*16 + slot_len.
+    # slots carry the parser's minimum (16 bytes) since zero is refused.
     decoded = [1] * 7 + [slot_len // 16]
     checksum = 0
     for value in decoded:
@@ -706,6 +707,18 @@ def _synthetic_ccf(tmp_path, slot_len=4096):
     path = tmp_path / "synthetic.ccf"
     path.write_bytes(blob)
     return str(path), hashlib.sha256(blob).hexdigest()
+
+
+def _unconfigure_prologue():
+    """Guide section 5's load preamble: the 3 Mbaud raise, then the
+    unconfigure pair (C3 page 0x0010, C1 word 0x0000 = 0x00 — doccap's
+    exact bytes, never 0x61 which faults the device), settle, purge."""
+    return [
+        _exchange(proto.ftdi_set_baud(proto.LOAD_BAUD), {}),
+        _exchange(proto.stream_send(proto.frame_c3(proto.segment_of(proto.REG_STATUS))), {}),
+        _exchange(proto.stream_send(proto.frame_c1(0x0000, b"\x00")), {}),
+        _exchange(proto.ftdi_purge("rx"), {}),
+    ]
 
 
 def _fpga_pass_script(bitstream, done_reads, chunk_sent=None, stop_after_short_chunk=False):
@@ -796,7 +809,11 @@ def test_configure_fpga_done_pin_never_asserts_refuses(tmp_path, monkeypatch):
     monkeypatch.setattr(proto, "CCF_SHA256", digest)
 
     async def run():
-        host = MockHost(_fpga_pass_script(bytes(7 * 16 + 4096), [b"\x00"]) + _flush_script())
+        host = MockHost(
+            _unconfigure_prologue()
+            + _fpga_pass_script(bytes(8208), [b"\x00"])
+            + _flush_script()
+        )
         _pace_clock(host)
         plugin = create_plugin()
         context = MockContext("op-1", deadline_monotonic=300.0)
@@ -829,7 +846,11 @@ def test_configure_fpga_done_asserted_still_ok(tmp_path, monkeypatch):
     monkeypatch.setattr(proto, "CCF_SHA256", digest)
 
     async def run():
-        host = MockHost(_fpga_pass_script(bytes(7 * 16 + 4096), [b"\x10"]) + _flush_script())
+        host = MockHost(
+            _unconfigure_prologue()
+            + _fpga_pass_script(bytes(8208), [b"\x10"])
+            + _flush_script()
+        )
         _pace_clock(host)
         plugin = create_plugin()
         context = MockContext("op-1", deadline_monotonic=300.0)
@@ -861,7 +882,7 @@ def test_configure_fpga_short_write_propagates(tmp_path, monkeypatch):
     it raises ConnectionError("serial write reported N of M bytes")
     whenever sent != len(data) — so the adapter re-checks nothing: the
     exception surfaces as a failure envelope, not a TIMEOUT and never
-    ok. The synthetic slot is 4096 bytes (one chunk at
+    ok. The synthetic slot is 8208 bytes (one chunk at
     BITSTREAM_CHUNK_MAX = 10000); the scripted refusal models the
     transport dying mid-chunk on the bitstream's own stream_send."""
     ccf_path, digest = _synthetic_ccf(tmp_path)
@@ -869,6 +890,7 @@ def test_configure_fpga_short_write_propagates(tmp_path, monkeypatch):
 
     async def run():
         script = [
+            *_unconfigure_prologue(),
             _exchange(proto.ftdi_purge("rx"), {}),
             _exchange(proto.ftdi_set_bitmode(proto.BITMODE_RESET, proto.BITMODE_RESET), {}),
                 _exchange(proto.ftdi_set_bitmode(proto.BITBANG_MASK_FPGA, proto.BITMODE_BITBANG), {}),
@@ -877,7 +899,7 @@ def test_configure_fpga_short_write_propagates(tmp_path, monkeypatch):
             _exchange(proto.stream_send(bytes([proto.FPGA_BITSTREAM_START])), {}),
             _exchange(proto.ftdi_read_pins(), {"data": b"\x08"}),  # INIT high
             _exchange(
-                proto.stream_send(bytes(7 * 16 + 4096)),  # the whole body, one chunk
+                proto.stream_send(bytes(8208)),  # slot 7 alone, one chunk
                 ConnectionError("serial write reported 1023 of 1024 bytes"),
             ),
         ]
@@ -918,8 +940,9 @@ def test_configure_fpga_full_pass_real_bitstream():
     blob = Path(REAL_CCF).read_bytes()
     assert hashlib.sha256(blob).hexdigest() == proto.CCF_SHA256
     header = proto.parse_ccf_header(blob)
-    slot = bytes(blob[header.body_offset:])  # the whole body, as loaded
-    bitstream = proto.swap_first_pages(slot)
+    # One page-exchanged image, guide section 5 — the doccap-proven load
+    # (addendum 83), never the whole eight-image body (addendum 82).
+    bitstream = proto.image_for_load(blob, header, 7)
     chunk_count = (len(bitstream) + proto.BITSTREAM_CHUNK_MAX - 1) // proto.BITSTREAM_CHUNK_MAX
 
     transfers = []
@@ -930,6 +953,7 @@ def test_configure_fpga_full_pass_real_bitstream():
     async def run():
         host = MockHost(
             [
+                *_unconfigure_prologue(),
                 _exchange(proto.ftdi_purge("rx"), {}),
                 _exchange(proto.ftdi_set_bitmode(0x00, 0x00), {}),
                 _exchange(proto.ftdi_set_bitmode(0x07, 0x01), {}),
@@ -976,7 +1000,7 @@ def test_configure_fpga_full_pass_real_bitstream():
         assert outcome["done"] is True
         assert outcome["bitstream_bytes"] == len(bitstream)
         assert outcome["attempts"] == 1
-        assert chunk_count > 100  # 1,057,840 bytes in <=10000-byte chunks
+        assert chunk_count > 100  # 1,058,384 bytes in <=10000-byte chunks
         host.assert_complete()
         await plugin.close(context)
     asyncio.run(run())
@@ -1966,11 +1990,12 @@ def test_configure_fpga_retries_when_done_never_asserts(monkeypatch, tmp_path):
     monkeypatch.setattr(proto, "CCF_SHA256", digest)
     blob = __import__("pathlib").Path(path).read_bytes()
     header = proto.parse_ccf_header(blob)
-    bitstream = proto.swap_first_pages(bytes(blob[header.body_offset:]))  # whole body
+    bitstream = proto.image_for_load(blob, header, 7)
 
     async def run():
         host = _AdvancingPinsHost(
-            _fpga_pass_script(bitstream, [b"\x00"])  # pass 1: DONE never
+            _unconfigure_prologue()
+            + _fpga_pass_script(bitstream, [b"\x00"])  # pass 1: DONE never
             + _fpga_pass_script(bitstream, [b"\x10"])  # pass 2: DONE asserts
             + _flush_script()
         )
@@ -2001,17 +2026,18 @@ def test_configure_fpga_fails_a_short_bitstream_send(monkeypatch, tmp_path):
     monkeypatch.setattr(proto, "CCF_SHA256", digest)
     blob = __import__("pathlib").Path(path).read_bytes()
     header = proto.parse_ccf_header(blob)
-    bitstream = proto.swap_first_pages(bytes(blob[header.body_offset:]))  # whole body
+    bitstream = proto.image_for_load(blob, header, 7)
     chunk_count = (len(bitstream) + proto.BITSTREAM_CHUNK_MAX - 1) // proto.BITSTREAM_CHUNK_MAX
-    # whole body = 7*16 filler + 20000-byte slot = 20112 -> 3 chunks; the
-    # short chunk is index 1 — a FULL 10000-byte cut reporting 5000 sent
-    assert chunk_count == 3
+    # one 20000-byte image -> 2 chunks; the short chunk is index 1 — a
+    # FULL 10000-byte cut reporting 5000 sent
+    assert chunk_count == 2
 
     async def run():
         # Chunk 2 reports 5000 of 10000 bytes sent: the pass fails at the
         # chunk, resets the interface mode, and never polls DONE.
         host = _AdvancingPinsHost(
-            _fpga_pass_script(
+            _unconfigure_prologue()
+            + _fpga_pass_script(
                 bitstream, [b"\x10"], chunk_sent={1: 5000}, stop_after_short_chunk=True
             )
         )

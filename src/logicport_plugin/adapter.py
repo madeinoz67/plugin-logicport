@@ -85,10 +85,9 @@ class _UnprimedSegment(RuntimeError):
 
 #: The default FPGA image. The technical reference's image matrix: image 7
 #: is the triggered-capture internal-clock image, "the image the bench used
-#: for all working captures". Slot 0 is a timing mode with no established
-#: purpose, and a slot-0 load answers the command dialect with EE/EF filler
-#: (measured 2026-11-06). A whole-body stream reaches a working dialect only
-#: because the FPGA ends on the LAST image — slot 7.
+#: for all working captures" — and the image doccap loaded for both real
+#: captures (addenda 83/84). Slot 0 is a timing mode with no established
+#: purpose.
 _FPGA_IMAGE_DEFAULT = 7
 
 #: Resync flush timings, from the C tools' flush_dev (full_load.c:11):
@@ -723,25 +722,36 @@ class Plugin:
             )
         try:
             header = proto.parse_ccf_header(blob)
-            # THE WHOLE BODY, as the working C tool streams it. Measured on
-            # this unit 2026-11-06: a single-image load (slot 7, every C-tool
-            # timing delta in place) answers the command dialect with fe/ff
-            # filler, while tools/full_load.c streaming all 8,387,696 body
-            # bytes reaches the working dialect (status 73, live cursor).
-            # The Technical Reference's "a client loads exactly one" was
-            # contradicted by the bench twice tonight; bench is operational
-            # truth. The FPGA configures on the LAST image it receives, so
-            # the body order ends on image 7 and `slot` records the intended
-            # selection in the result row.
-            slot_bytes = bytes(blob[header.body_offset :])
+            # ONE page-exchanged image, guide section 5: "Load one image,
+            # never all eight. A single stream of the whole body faulted
+            # the device." The whole-body stream this action used to send
+            # was the faulted-device arc's recipe (addendum 82); the proven
+            # load is doccap's — image 7, page-exchanged, 3 Mbaud (addendum
+            # 83, tools/doccap-run1.txt).
+            bitstream = proto.image_for_load(blob, header, slot)
+            offset, length = proto.ccf_slot_bounds(header, slot)
         except ValueError as exc:
             return self._failure_inject(operation_id, verb, "PROTOCOL_ERROR", str(exc))
-        bitstream = proto.swap_first_pages(slot_bytes)
-        offset, length = header.body_offset, len(slot_bytes)
 
         remaining = self._deadline_check(context)
         remaining()
         await context.mark_dispatch_started()
+        # The load rides the faster line — Client Guide section 4, "Three
+        # Mbaud"; doccap's whole-session rate (addendum 83). The resync
+        # flush after a DONE pass restores the 460800 command rate.
+        await self.services.transfer(proto.ftdi_set_baud(proto.LOAD_BAUD), context)
+        # Guide section 5: "To change image, unconfigure first. A configured
+        # device keeps DONE high, so a new stream is a no-op. Write 0x00 to
+        # register 0x00100000, confirm DONE drops." The register is page
+        # 0x0010, word 0x0000 — the same C3/C1 pair doccap sends (raw
+        # stream writes, no reply contract: fire, settle 100 ms, purge).
+        # Harmless on an unconfigured device (doccap ran it on both fresh
+        # power cycles); the payload is 0x00 — NEVER 0x61, which faults the
+        # device (guide's fault table, replug-only).
+        await self.services.transfer(proto.stream_send(proto.frame_c3(proto.segment_of(proto.REG_STATUS))), context)
+        await self.services.transfer(proto.stream_send(proto.frame_c1(0x0000, b"\x00")), context)
+        await _pace_wait(0.1)
+        await self.services.transfer(proto.ftdi_purge("rx"), context)
         for attempt in range(1, attempts + 1):
             outcome = await self._fpga_pass(context, bitstream, poll_ms)
             if outcome is not None:
@@ -766,7 +776,8 @@ class Plugin:
                             "bitstream_bytes": len(bitstream),
                             "digest_verified": True,
                             "checksum_ok": header.checksum_ok,
-                            "pages_swapped": len(slot_bytes) > 2 * proto.PAGE_BYTES,
+                            "unconfigured": True,
+                            "pages_swapped": True,
                             "init_asserted": outcome["init_asserted"],
                             "done": outcome["done"],
                             "resync_ok": flush_ok,
@@ -812,9 +823,9 @@ class Plugin:
         """
         await self.services.transfer(proto.ftdi_purge("rx"), context)
         await self.services.transfer(proto.ftdi_set_bitmode(proto.BITMODE_RESET, proto.BITMODE_RESET), context)
-        # The load rides the faster line (TR load-recipe step 1: baud
-        # 3000000); the bit-bang pins are unaffected by the baud, and the
-        # stream itself drops from ~23 s to ~3.5 s per image.
+        # The caller has raised the line to LOAD_BAUD (guide section 4);
+        # the bit-bang pins are unaffected by the baud, and the stream
+        # itself drops from ~23 s to ~3.5 s per image.
         await self.services.transfer(
             proto.ftdi_set_bitmode(proto.BITBANG_MASK_FPGA, proto.BITMODE_BITBANG), context
         )

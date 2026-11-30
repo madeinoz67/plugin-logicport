@@ -12,6 +12,9 @@ Whole-body load at 460800, image-7 default recorded, timed flush
 select with parsed ACK, purge-before-every-parse. Bench result: device
 still answers filler — driver-layer difference (pyftdi vs libftdi) is the
 surviving hypothesis. Evidence: `tools/session-2026-11-06-*.json`.
+**Retracted (addendum 82):** the filler state was a FAULTED device; the
+whole-body load itself faults it (guide section 5). The surviving
+hypothesis died with the bench's cause. Phase 5 carries the real recipe.
 
 - [x] Purge-before-parse, prime, timings, whole-body load
 - [x] UI preset/digest defect fixed (check-preset 4/4, check-ui green)
@@ -42,3 +45,12 @@ PR 239 (validated pre-merge on hardware). Plugin-side reply pacing landed
 
 configure_fpga → status in dialect → read_samples → dataset via d9's
 PR-3 admission surface. Exit: a decoded capture through the plugin.
+
+State: the GOAL is proven at tool level — doccap (guide-verbatim:
+unconfigure, ONE page-exchanged image 7 at 3 Mbaud, DONE, configure,
+capture, section 7 decode) produced two real captures (addenda 83/84,
+`tools/doccap-run*.txt`). The adapter port landed (ddf6eda, 5c07c5a):
+configure_fpga now loads exactly that recipe. Remaining: bench-validate
+the ADAPTER's own chain against the live device (one continuous
+session), read_samples against a fresh capture, then Phase 3's vectors
+from a journal of that working session.
