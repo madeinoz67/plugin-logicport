@@ -1403,3 +1403,75 @@ def test_evidence_root_stays_out_of_version_control():
         shutil.rmtree(EVIDENCE_ROOT if created else probe.parent, ignore_errors=True)
     assert ignored.returncode == 0
     assert not any(".verify" in line for line in status.splitlines()), status
+
+
+def scripted_probes(monkeypatch, support, kills, ps_returncode, ps_stdout=""):
+    """Point ``process_gone``'s two probes at a script: kill outcomes, then the ps answer.
+
+    ``kills`` holds one outcome per kill probe, ``None`` for "the pid is
+    present" and an exception instance for "the probe raised". The list is
+    read in order and its last entry repeats.
+    """
+    seen = []
+
+    def kill(pid, signal_number):
+        seen.append((pid, signal_number))
+        outcome = kills[min(len(seen) - 1, len(kills) - 1)]
+        if outcome is not None:
+            raise outcome
+
+    ps = SimpleNamespace(
+        run=lambda *args, **kwargs: subprocess.CompletedProcess(
+            args, ps_returncode, ps_stdout, ""
+        )
+    )
+    monkeypatch.setattr(support, "os", SimpleNamespace(kill=kill))
+    monkeypatch.setattr(support, "subprocess", ps)
+    return seen
+
+
+def test_process_gone_retries_the_kill_probe_when_ps_misses_a_reaped_pid(monkeypatch):
+    """AC-1 (#19): a pid reaped between the probes is gone, not "not gone".
+
+    The kill probe answers "present" and then the pid is reaped, so ``ps``
+    exits nonzero because the pid left the process table. The kill probe is
+    the authority for existence: the second probe sees the pid is gone.
+    """
+    support = load_helper(monkeypatch, "verify_support")
+    seen = scripted_probes(monkeypatch, support, [None, ProcessLookupError()], ps_returncode=1)
+    assert support.process_gone(4242, 1.0) is True
+    assert len(seen) == 2, "the kill probe ran again after ps missed the pid"
+
+
+def test_process_gone_answers_not_gone_for_a_live_pid_within_the_timeout(monkeypatch):
+    """AC-2 (#19): a live pid still answers "not gone", and the wait is the timeout."""
+    support = load_helper(monkeypatch, "verify_support")
+    child = subprocess.Popen([sys.executable, "-I", "-c", "import time; time.sleep(30)"])
+    try:
+        started = time.monotonic()
+        answer = support.process_gone(child.pid, 0.3)
+        waited = time.monotonic() - started
+    finally:
+        child.kill()
+        child.wait(timeout=10)
+    assert answer is False
+    assert waited >= 0.3
+    assert waited < 5.0
+
+
+def test_process_gone_stays_not_gone_when_ps_fails_for_a_live_pid(monkeypatch):
+    """AC-3 (#19): a ps failure that is not a death stays fail-closed.
+
+    ``ps`` can fail for a reason other than a dead pid. The pid is live, so
+    the answer must stay "not gone" whatever ``ps`` reports.
+    """
+    support = load_helper(monkeypatch, "verify_support")
+    scripted_probes(monkeypatch, support, [None], ps_returncode=1)
+    assert support.process_gone(os.getpid(), 1.0) is False
+
+
+def test_process_gone_still_counts_a_zombie_as_gone(monkeypatch):
+    """AC-4 (#19): the zombie branch is unchanged: init did not reap, so ps says Z."""
+    support = load_helper(monkeypatch, "verify_support")
+    scripted_probes(monkeypatch, support, [None], ps_returncode=0, ps_stdout="Z\n")
+    assert support.process_gone(4242, 1.0) is True
