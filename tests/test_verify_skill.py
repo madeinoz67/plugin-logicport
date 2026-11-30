@@ -151,12 +151,13 @@ def report(result):
 
 
 def refused(result, code):
-    """A refused command: exit 1, the stable refusal code, and its fix on stderr."""
+    """A refused command: exit 1, the stable refusal code, its version and its fix on stderr."""
     assert result.returncode == 1, result.stderr
     body = report(result)
     assert body["status"] == "failed"
     assert body["refusal"] == code
     assert body["exit"] == 1
+    assert body["skill"] == {"name": "verify-logicport", "version": "1.0.0"}
     assert body["fix"], "a refusal names the command or flag that fixes it"
     assert "Traceback" not in result.stderr
     return body
@@ -316,7 +317,7 @@ def test_plain_output_keeps_data_on_stdout_and_a_refusal_on_stderr(tmp_path):
     assert failure.returncode == 1
     assert failure.stdout == ""
     first, second = failure.stderr.splitlines()
-    assert first == "verify-logicport: doctor refused: fixture_missing (absent.json)"
+    assert first == "verify-logicport 1.0.0: doctor refused: fixture_missing (absent.json)"
     assert second.startswith("fix: ")
 
 

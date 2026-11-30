@@ -513,6 +513,7 @@ def main(argv: list[str] | None = None) -> int:
         if tripwire is not None
         else {"state": "unknown", "attempts": 0, "reason": failure.detail}
     )
+    skill = {"name": verify_support.SKILL_NAME, "version": verify_support.SKILL_VERSION}
     report = {
         "schema": verify_support.SCHEMA,
         "command": args.command,
@@ -521,6 +522,7 @@ def main(argv: list[str] | None = None) -> int:
         "detail": failure.detail,
         "fix": verify_support.REFUSAL_FIXES.get(failure.code, ""),
         "exit": 1,
+        "skill": skill,
         **failure.extra,
         "tripwire": {
             "state": state["state"],
@@ -533,7 +535,7 @@ def main(argv: list[str] | None = None) -> int:
         _emit(sys.stderr, report, True)
     else:
         sys.stderr.write(
-            f"verify-logicport: {args.command} refused: {failure.code}"
+            f"{skill['name']} {skill['version']}: {args.command} refused: {failure.code}"
             f"{f' ({failure.detail})' if failure.detail is not None else ''}\n"
         )
         sys.stderr.write(f"fix: {report['fix']}\n")
