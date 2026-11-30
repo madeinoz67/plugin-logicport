@@ -13,12 +13,14 @@ device. The only device-open attempts are the tripwire control's synthetic
 ones, and the harness must refuse them inside its own instance.
 """
 
+import fcntl
 import hashlib
 import json
 import os
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -32,10 +34,16 @@ SKILL = ROOT / ".claude" / "skills" / "verify-logicport"
 ENTRY = SKILL / "helpers" / "verify_logicport.py"
 FIXTURE = SKILL / "fixtures" / "capture-read-samples.json"
 EVIDENCE_ROOT = ROOT / ".verify"
+TIMES = ("recorded_at", "created_at", "started_at")
 
 #: The whole option surface of the entry point. A provider or device would
 #: need an option, an environment variable or a config key to be selected.
-OPTIONS = {"": {"--json", "--verbose"}, "doctor": {"--fixture"}}
+OPTIONS = {
+    "": {"--json", "--verbose"},
+    "doctor": {"--fixture"},
+    "launch": {"--run-id", "--fixture"},
+    "cleanup": {"--run-id"},
+}
 SELECTION_WORDS = (
     "adapter",
     "binding",
@@ -49,6 +57,13 @@ SELECTION_WORDS = (
     "url",
     "vendor",
 )
+ARMED = {"state": "armed", "attempts": 0, "reason": None, "guarded": ["pyftdi", "serial", "usb"]}
+IDENTIFY = {
+    "status": "ok",
+    "manufacturer": "Intronix",
+    "model": "LogicPort",
+    "source": "commissioned",
+}
 
 LIVE_BINDING = """
 import os
@@ -103,7 +118,7 @@ sys.modules["pyftdi"] = types.ModuleType("pyftdi")
 """
 
 
-def skill(*args, env=None, stdin=None):
+def skill(*args, env=None, stdin=None, umask=None):
     """Run the entry point as an operator does, with ``--json``."""
     environment = dict(os.environ)
     environment.update(env or {})
@@ -115,6 +130,7 @@ def skill(*args, env=None, stdin=None):
         capture_output=True,
         text=True,
         timeout=120,
+        **({"umask": umask} if umask is not None else {}),
     )
     if result.returncode != 0:
         assert result.stdout == "", "a failed command prints nothing to stdout"
@@ -172,7 +188,12 @@ def instance_pids(value):
     pids = []
     for line in table.splitlines():
         pid, _, command = line.strip().partition(" ")
-        if "verify_instance.py" in command.split() and f"--run-id {value}" in command:
+        words = command.split()
+        if (
+            words[:1] == [sys.executable]
+            and any(word.endswith("/verify_instance.py") for word in words[1:3])
+            and f"--run-id {value}" in command
+        ):
             pids.append(int(pid))
     return pids
 
@@ -232,12 +253,7 @@ def test_doctor_exits_0_dispatches_no_request_and_reports_no_real_device_binding
     }
     assert body["requests_dispatched"] == 0
     assert body["transfers"] == 0
-    assert body["tripwire"] == {
-        "state": "armed",
-        "attempts": 0,
-        "reason": None,
-        "guarded": ["pyftdi", "serial", "usb"],
-    }
+    assert body["tripwire"] == ARMED
     assert body["fixture"] == {
         "name": "capture-read-samples",
         "sha256": hashlib.sha256(FIXTURE.read_bytes()).hexdigest(),
@@ -284,9 +300,9 @@ def test_an_unknown_command_is_never_guessed(typed):
     assert evidence_entries() == []
 
 
-@pytest.mark.parametrize("command", ["doctor"])
+@pytest.mark.parametrize("command", ["doctor", "launch"])
 def test_missing_fixture_fails_closed(tmp_path, run_id, command):
-    """A missing fixture refuses before anything starts; nothing is dispatched."""
+    """A missing fixture refuses before anything starts and before anything is written."""
     before = evidence_entries()
     result = skill(
         command, *(["--run-id", run_id] if command == "launch" else []),
@@ -294,8 +310,7 @@ def test_missing_fixture_fails_closed(tmp_path, run_id, command):
     )
     body = refused(result, "fixture_missing")
     assert body["tripwire"]["attempts"] == 0
-    # doctor writes nothing; a refused launch may leave only its own run directory
-    assert evidence_entries() == before + ([run_id] if command == "launch" else [])
+    assert evidence_entries() == before, "a missing fixture writes nothing"
     assert instance_pids(run_id) == [], "a missing fixture starts nothing"
     if command == "launch":
         assert body["child_started"] is False
@@ -329,15 +344,38 @@ def test_fixture_cannot_request_another_action(tmp_path, action):
     refused(skill("doctor", "--fixture", str(path)), "fixture_invalid")
 
 
-def test_real_binding_fails_closed_before_use(tmp_path):
+@pytest.mark.parametrize("command", ["doctor", "launch"])
+def test_real_binding_fails_closed_before_use(tmp_path, run_id, command):
     """A live transport offered under the scripted host's name is never constructed."""
     sentinel = tmp_path / "live-transport-constructed"
     before = evidence_entries()
-    result = skill("doctor", env=shadow(
-        tmp_path, LIVE_BINDING, VERIFY_TEST_SENTINEL=str(sentinel)))
-    refused(result, "binding_not_fixture_only")
+    result = skill(
+        command, *(["--run-id", run_id] if command == "launch" else []),
+        env=shadow(tmp_path, LIVE_BINDING, VERIFY_TEST_SENTINEL=str(sentinel)),
+    )
+    body = refused(result, "binding_not_fixture_only")
     assert not sentinel.exists(), "the live transport was constructed"
-    assert evidence_entries() == before
+    assert instance_pids(run_id) == []
+    if command == "launch":
+        assert body["child_started"] is False
+        # The refused launch leaves its record, and nothing else beside the manifest.
+        assert without_times(record(run_id, "launch.json")) == {
+            "schema": 1,
+            "run_id": run_id,
+            "command": "launch",
+            "status": "failed",
+            "refusal": "binding_not_fixture_only",
+            "child_started": False,
+            "doctor": None,
+            "identify": None,
+            "child": None,
+            "tripwire": ARMED,
+        }
+        assert sorted(entry.name for entry in (EVIDENCE_ROOT / run_id).iterdir()) == [
+            "launch.json", "manifest.json",
+        ]
+    else:
+        assert evidence_entries() == before
 
 
 @pytest.mark.parametrize(
@@ -370,6 +408,319 @@ def test_adapter_of_another_checkout_is_unverifiable(tmp_path):
     refused(skill("doctor", env={"PYTHONPATH": str(package.parent)}), "adapter_unverifiable")
 
 
+def record(run_id, name):
+    return json.loads((EVIDENCE_ROOT / run_id / name).read_text())
+
+
+def without_times(value):
+    """A record with its timestamps removed, so it can be compared exactly."""
+    if isinstance(value, dict):
+        return {key: without_times(item) for key, item in value.items() if key not in TIMES}
+    if isinstance(value, list):
+        return [without_times(item) for item in value]
+    return value
+
+
+def mode(path):
+    return stat.S_IMODE(path.lstat().st_mode)
+
+
+def digests(run_id):
+    """Name and digest of every regular file in the run directory."""
+    return {
+        entry.name: hashlib.sha256(entry.read_bytes()).hexdigest()
+        for entry in sorted((EVIDENCE_ROOT / run_id).iterdir())
+        if entry.is_file()
+    }
+
+
+def launched(run_id, **kwargs):
+    """A run with its instance ready, through the public launch."""
+    result = skill("launch", "--run-id", run_id, **kwargs)
+    assert result.returncode == 0, result.stderr
+    return report(result)
+
+
+def rewrite_manifest(run_id, change):
+    path = EVIDENCE_ROOT / run_id / "manifest.json"
+    manifest = json.loads(path.read_text())
+    change(manifest)
+    path.write_text(json.dumps(manifest))
+
+
+def test_launch_reports_ready_only_after_open_and_the_static_identify(run_id):
+    """AC-1: ready means the adapter opened and the static identify answered against the mock."""
+    body = launched(run_id)
+    pid = body["child"]["pid"]
+    assert body["status"] == "ready"
+    assert body["run_id"] == run_id
+    assert body["device_open_attempts"] == 0
+    assert instance_pids(run_id) == [pid]
+    ready = without_times(record(run_id, "ready.json"))
+    assert ready == {
+        "schema": 1,
+        "run_id": run_id,
+        "pid": pid,
+        "adapter_opened": True,
+        "identify": IDENTIFY,
+        "requests_dispatched": 0,
+        "transfers": 0,
+        "scripted": 33,
+        "pending": 33,
+        "tripwire": ARMED,
+    }
+    launch = without_times(record(run_id, "launch.json"))
+    headroom = launch["doctor"].pop("control_socket")["headroom_bytes"]
+    assert 0 < headroom <= 64
+    assert launch == {
+        "schema": 1,
+        "run_id": run_id,
+        "command": "launch",
+        "status": "ready",
+        "refusal": None,
+        "child_started": True,
+        "doctor": {
+            "sdk": {"pinned": "0.24.0", "installed": "0.24.0"},
+            "fixture": {
+                "name": "capture-read-samples",
+                "sha256": hashlib.sha256(FIXTURE.read_bytes()).hexdigest(),
+                "exchanges": 33,
+            },
+            "binding": {
+                "kind": "fixture",
+                "host": "benchweave_sdk.testing.MockHost",
+                "real_device_active": False,
+            },
+            "adapter": {"entry": "logicport_plugin.adapter.create_plugin"},
+            "requests_dispatched": 0,
+            "transfers": 0,
+        },
+        "identify": IDENTIFY,
+        "child": {
+            "pid": pid,
+            "ppid": launch["child"]["ppid"],
+            "state": "ready",
+            "instance_sha256": hashlib.sha256(
+                (SKILL / "helpers" / "verify_instance.py").read_bytes()
+            ).hexdigest(),
+        },
+        "tripwire": ARMED,
+    }
+    manifest = record(run_id, "manifest.json")
+    assert manifest["owner"]["uid"] == os.getuid()
+    assert manifest["skill"] == {"name": "verify-logicport", "version": "1.0.0"}
+    assert manifest["sdk_pin"] == "0.24.0"
+    assert manifest["binding"] == {
+        "kind": "fixture",
+        "host": "benchweave_sdk.testing.MockHost",
+        "fixture": "capture-read-samples",
+        "fixture_sha256": hashlib.sha256(FIXTURE.read_bytes()).hexdigest(),
+    }
+    assert manifest["child"]["pid"] == pid
+    assert manifest["child"]["state"] == "ready"
+
+
+def test_a_minted_run_keeps_its_evidence_private_under_a_permissive_umask():
+    """AC-4 evidence rules: ``.verify/<run-id>/`` is 0700 at creation and its files 0600."""
+    before = evidence_entries()
+    try:
+        result = skill("launch", umask=0)
+        assert result.returncode == 0, result.stderr
+        body = report(result)
+        run_id = body["run_id"]
+        assert re.fullmatch(r"\d{8}t\d{6}z-[0-9a-f]{6}", run_id)
+        run_dir = EVIDENCE_ROOT / run_id
+        assert mode(run_dir) == 0o700
+        for name in ("manifest.json", "launch.json", "ready.json"):
+            assert mode(run_dir / name) == 0o600
+        assert mode(run_dir / "ctl") == 0o700, "the control socket is owner-only too"
+        assert record(run_id, "manifest.json")["owner"]["uid"] == os.getuid()
+        assert body["evidence_dir"] == f".verify/{run_id}"
+        assert skill("cleanup", "--run-id", run_id).returncode == 0
+    finally:
+        for name in set(evidence_entries()) - set(before):
+            shutil.rmtree(EVIDENCE_ROOT / name, ignore_errors=True)
+
+
+@pytest.mark.parametrize("bad", ["../escape", "SHORT", "x", "a" * 80, "has/slash", "has.dot"])
+def test_a_run_id_that_is_not_a_plain_name_is_refused(bad):
+    body = refused(skill("launch", "--run-id", bad), "run_id_invalid")
+    assert body["child_started"] is False
+    assert evidence_entries() == []
+
+
+def test_launch_refuses_to_start_a_second_instance_for_a_run(run_id):
+    pid = launched(run_id)["child"]["pid"]
+    before = digests(run_id)
+    body = refused(skill("launch", "--run-id", run_id), "run_already_launched")
+    assert body["child_started"] is False
+    assert instance_pids(run_id) == [pid]
+    assert digests(run_id) == before
+
+
+def test_launch_does_not_report_ready_when_the_instance_cannot_start(tmp_path, run_id):
+    """A run whose launch was refused can be launched again; an instance with no lock fails it."""
+    refused(
+        skill(
+            "launch",
+            "--run-id",
+            run_id,
+            env=shadow(tmp_path, LIVE_BINDING, VERIFY_TEST_SENTINEL=str(tmp_path / "sentinel")),
+        ),
+        "binding_not_fixture_only",
+    )
+    with open(EVIDENCE_ROOT / run_id / "instance.lock", "w") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        body = refused(skill("launch", "--run-id", run_id), "instance_lock_held")
+    assert body["child_started"] is True
+    assert instance_pids(run_id) == []
+    launch = without_times(record(run_id, "launch.json"))
+    assert launch["status"] == "failed"
+    assert launch["refusal"] == "instance_lock_held"
+    assert launch["identify"] is None
+    assert launch["child"]["state"] == "failed"
+    assert without_times(record(run_id, "manifest.json"))["child"]["state"] == "failed"
+    assert without_times(record(run_id, "instance-failed.json")) == {
+        "schema": 1,
+        "run_id": run_id,
+        "stage": "lock",
+        "refusal": "instance_lock_held",
+        "tripwire": ARMED,
+    }
+    assert skill("cleanup", "--run-id", run_id).returncode == 0
+
+
+def test_cleanup_closes_the_adapter_reaps_the_child_and_keeps_the_evidence(run_id):
+    """AC-4: no process remains, the adapter closed, and every earlier record is intact."""
+    pid = launched(run_id)["child"]["pid"]
+    before = digests(run_id)
+    result = skill("cleanup", "--run-id", run_id)
+    assert result.returncode == 0, result.stderr
+    assert result.stderr == ""
+    body = report(result)
+    assert body["status"] == "cleaned"
+    assert body["child"] == {"pid": pid, "exited": True, "stop": "request"}
+    assert body["device_open_attempts"] == 0
+    run_dir = EVIDENCE_ROOT / run_id
+    assert instance_pids(run_id) == []
+    assert wait_for_exit(pid)
+    assert mode(run_dir) == 0o700
+    assert without_times(record(run_id, "close.json")) == {
+        "schema": 1,
+        "run_id": run_id,
+        "status": "closed",
+        "reason": "stop",
+        "adapter_closed": True,
+        "transport_closed": True,
+        "tripwire": ARMED,
+    }
+    assert without_times(record(run_id, "cleanup.json")) == {
+        "schema": 1,
+        "run_id": run_id,
+        "command": "cleanup",
+        "status": "cleaned",
+        "refusal": None,
+        "ownership": "verified",
+        "child": {"pid": pid, "exited": True, "stop": "request"},
+        "evidence": {
+            "survived": True,
+            "records": ["close.json", "launch.json", "manifest.json", "ready.json"],
+        },
+        "run": {"tripwire": "armed", "attempts": 0},
+        "tripwire": ARMED,
+    }
+    after = digests(run_id)
+    assert set(after) == set(before) | {"cleanup.json", "close.json"}
+    assert {name: after[name] for name in before} == before, "cleanup alters no earlier evidence"
+    assert sorted(entry.name for entry in run_dir.iterdir()) == [
+        "cleanup.json", "close.json", "instance.lock", "launch.json", "manifest.json", "ready.json",
+    ]
+    assert all(mode(run_dir / name) == 0o600 for name in after)
+
+
+@pytest.mark.parametrize(
+    "tamper, code",
+    [
+        pytest.param(
+            lambda manifest: manifest["child"].__setitem__("pid", os.getpid()),
+            "ownership_mismatch",
+            id="child-pid-is-another-live-process",
+        ),
+        pytest.param(
+            lambda manifest: manifest["owner"].__setitem__("uid", os.getuid() + 1),
+            "ownership_mismatch",
+            id="another-owner",
+        ),
+        pytest.param(
+            lambda manifest: manifest.__setitem__("run_id", manifest["run_id"] + "-copy"),
+            "ownership_mismatch",
+            id="manifest-of-another-run",
+        ),
+        pytest.param("unlink", "ownership_unverifiable", id="manifest-missing"),
+        pytest.param("truncate", "ownership_unverifiable", id="manifest-corrupt"),
+        pytest.param(0o755, "ownership_unverifiable", id="run-directory-not-private"),
+    ],
+)
+def test_cleanup_refuses_ownership_it_cannot_verify_and_deletes_nothing(run_id, tamper, code):
+    pid = launched(run_id)["child"]["pid"]
+    run_dir = EVIDENCE_ROOT / run_id
+    path = run_dir / "manifest.json"
+    saved = path.read_bytes()
+    if tamper == "unlink":
+        path.unlink()
+    elif tamper == "truncate":
+        path.write_bytes(saved[:30])
+    elif isinstance(tamper, int):
+        run_dir.chmod(tamper)
+    else:
+        rewrite_manifest(run_id, tamper)
+    touched = digests(run_id)
+    refused(skill("cleanup", "--run-id", run_id), code)
+    assert digests(run_id) == touched, "a refused cleanup writes and deletes nothing"
+    assert mode(run_dir) == (tamper if isinstance(tamper, int) else 0o700)
+    assert instance_pids(run_id) == [pid], "a refused cleanup stops nothing"
+    if isinstance(tamper, int):
+        run_dir.chmod(0o700)
+    else:
+        path.write_bytes(saved)
+    assert skill("cleanup", "--run-id", run_id).returncode == 0
+
+
+def test_cleanup_refuses_a_run_it_cannot_find():
+    before = evidence_entries()
+    refused(skill("cleanup", "--run-id", "t-absent-00000000"), "ownership_unverifiable")
+    assert evidence_entries() == before
+
+
+def test_cleanup_does_not_signal_an_instance_that_does_not_answer(run_id):
+    """Cleanup never signals: an instance that cannot be asked is named and left alone."""
+    pid = launched(run_id)["child"]["pid"]
+    before = digests(run_id)
+    os.kill(pid, signal.SIGSTOP)
+    try:
+        body = refused(skill("cleanup", "--run-id", run_id), "instance_unresponsive")
+        assert body["child"]["pid"] == pid
+    finally:
+        os.kill(pid, signal.SIGCONT)
+    assert digests(run_id) == before
+    assert instance_pids(run_id) == [pid]
+    assert skill("cleanup", "--run-id", run_id).returncode == 0
+
+
+def test_an_instance_that_died_without_closing_leaves_the_tripwire_state_unknown(run_id):
+    """No close record means no final tripwire state; the run cannot be certified clean."""
+    pid = launched(run_id)["child"]["pid"]
+    os.kill(pid, signal.SIGKILL)
+    assert wait_for_exit(pid)
+    result = skill("cleanup", "--run-id", run_id)
+    assert result.returncode == 1, result.stderr
+    body = report(result)
+    assert body["status"] == "failed"
+    assert body["refusal"] == "tripwire_state_unknown"
+    assert body["child"] == {"pid": pid, "exited": True, "stop": "already_exited"}
+    assert not (EVIDENCE_ROOT / run_id / "close.json").exists()
+
+
 @pytest.mark.parametrize(
     "body, reason",
     [
@@ -390,8 +741,9 @@ def test_unknown_tripwire_state_fails_closed(tmp_path, body, reason):
 
 def test_evidence_root_stays_out_of_version_control():
     """The evidence lives under ``.verify/`` and git never lists it."""
+    created = not EVIDENCE_ROOT.exists()
     probe = EVIDENCE_ROOT / "gitignore-probe" / "launch.json"
-    probe.parent.mkdir(parents=True, exist_ok=True)
+    probe.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
     probe.write_text("{}")
     try:
         ignored = subprocess.run(
@@ -401,6 +753,6 @@ def test_evidence_root_stays_out_of_version_control():
             ["git", "status", "--porcelain"], cwd=ROOT, capture_output=True, text=True, check=True
         ).stdout
     finally:
-        shutil.rmtree(probe.parent, ignore_errors=True)
+        shutil.rmtree(EVIDENCE_ROOT if created else probe.parent, ignore_errors=True)
     assert ignored.returncode == 0
     assert not any(".verify" in line for line in status.splitlines()), status

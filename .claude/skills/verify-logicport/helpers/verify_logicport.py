@@ -18,7 +18,10 @@ from __future__ import annotations
 import argparse
 import difflib
 import json
+import os
+import subprocess
 import sys
+import time
 import traceback
 from pathlib import Path
 from typing import Any, NoReturn
@@ -28,6 +31,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import verify_support  # noqa: E402  (the script directory is not on sys.path under -I or -P)
 import verify_tripwire  # noqa: E402
 
+READY_TIMEOUT_S = 30.0
+IDENTIFY_TIMEOUT_S = 3.0
+STOP_TIMEOUT_S = 10.0
+EXIT_TIMEOUT_S = 5.0
+
 EPILOG = """\
 exit codes: 0 passed, 1 refused or failed, 2 usage error
 a failed command prints nothing to stdout; with --json its report goes to stderr
@@ -35,6 +43,10 @@ network: none   external services: none
 docs: docs/adr/0011-verify-logicport.md
 support: https://github.com/madeinoz67/plugin-logicport/issues
 """
+FIXTURE_HELP = (
+    "the capture fixture: a JSON file, or - for stdin (default: the skill's own)"
+)
+RUN_ID_HELP = "the run's id: 8 to 64 lowercase letters, digits or dashes"
 
 
 class _Parser(argparse.ArgumentParser):
@@ -46,6 +58,17 @@ class _Parser(argparse.ArgumentParser):
             if near:
                 message = f"{message}; did you mean '{near[0]}'? nothing was run"
         super().error(message)
+
+
+def _command(commands: Any, name: str, help: str, description: str) -> argparse.ArgumentParser:
+    return commands.add_parser(
+        name,
+        help=help,
+        description=description,
+        epilog=EPILOG,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        allow_abbrev=False,
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -63,28 +86,58 @@ def build_parser() -> argparse.ArgumentParser:
         "--verbose", action="store_true", help="print the traceback of an internal error"
     )
     commands = parser.add_subparsers(dest="command", required=True)
-    doctor = commands.add_parser(
+    doctor = _command(
+        commands,
         "doctor",
-        help="read-only: is a verification run safe to drive in this checkout?",
-        description=(
-            "Check fixture availability and the fixture-only binding, and report that no"
-            " real-device binding is active. Dispatches no request and writes nothing."
-        ),
-        epilog=EPILOG,
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-        allow_abbrev=False,
+        "read-only: is a verification run safe to drive in this checkout?",
+        "Check fixture availability and the fixture-only binding, and report that no"
+        " real-device binding is active. Dispatches no request and writes nothing.",
     )
     doctor.add_argument(
-        "--fixture",
-        default=str(verify_support.DEFAULT_FIXTURE),
-        metavar="FILE",
-        help="the capture fixture to check: a JSON file, or - for stdin (default: the skill's own)",
+        "--fixture", default=str(verify_support.DEFAULT_FIXTURE), metavar="FILE", help=FIXTURE_HELP
     )
+    launch = _command(
+        commands,
+        "launch",
+        "start the run-owned instance: adapter open, then the static identify",
+        "Create the run directory .verify/<run-id>/ (mode 0700), start one instance process and"
+        " report ready only after the adapter opened and the static identify answered against"
+        " the mock. A missing fixture, a live host or an unknown tripwire state starts nothing.",
+    )
+    launch.add_argument("--run-id", metavar="ID", help=RUN_ID_HELP + " (default: minted)")
+    launch.add_argument(
+        "--fixture", default=str(verify_support.DEFAULT_FIXTURE), metavar="FILE", help=FIXTURE_HELP
+    )
+    cleanup = _command(
+        commands,
+        "cleanup",
+        "close the adapter, stop the run-owned instance and keep the evidence",
+        "Verify that the run is yours and that its instance is the one the manifest names,"
+        " ask it to close the adapter and exit, verify the exit, and verify that the evidence"
+        " survives. Cleanup never signals: an ownership it cannot verify refuses and deletes"
+        " nothing.",
+    )
+    cleanup.add_argument("--run-id", required=True, metavar="ID", help=RUN_ID_HELP)
     return parser
 
 
 def _files(reads: list[str], writes: list[str]) -> dict[str, list[str]]:
     return {"reads": reads, "writes": writes}
+
+
+def _run_files(run: verify_support.Run, *names: str) -> list[str]:
+    return [f"{verify_support.EVIDENCE_ROOT}/{run.id}/{name}" for name in names]
+
+
+def _report(run: verify_support.Run, record: dict[str, Any], reads: list[str], writes: list[str]):
+    """A command's stdout report: its evidence record, plus where the evidence is."""
+    attempts = record["run"]["attempts"] if "run" in record else record["tripwire"]["attempts"]
+    return {
+        **record,
+        "evidence_dir": f"{verify_support.EVIDENCE_ROOT}/{run.id}",
+        "device_open_attempts": attempts,
+        "files": _files(reads, _run_files(run, *writes)),
+    }
 
 
 def command_doctor(args: argparse.Namespace, tripwire: Any) -> dict[str, Any]:
@@ -97,13 +150,227 @@ def command_doctor(args: argparse.Namespace, tripwire: Any) -> dict[str, Any]:
         "refusal": None,
         "exit": 0,
         "skill": {"name": verify_support.SKILL_NAME, "version": verify_support.SKILL_VERSION},
-        "files": _files(["pyproject.toml", args.fixture, "src/logicport_plugin/adapter.py",
-                         "src/logicport_plugin/descriptor.json"], []),
+        "files": _files(
+            [
+                "pyproject.toml",
+                args.fixture,
+                "src/logicport_plugin/adapter.py",
+                "src/logicport_plugin/descriptor.json",
+            ],
+            [],
+        ),
         **checks,
     }
 
 
-COMMANDS = {"doctor": command_doctor}
+def _launch_record(
+    run: verify_support.Run,
+    doctor: dict[str, Any] | None,
+    identify: dict[str, Any] | None,
+    child: dict[str, Any] | None,
+    refusal: str | None,
+    tripwire: Any,
+) -> dict[str, Any]:
+    return {
+        "schema": verify_support.SCHEMA,
+        "run_id": run.id,
+        "command": "launch",
+        "status": "failed" if refusal else "ready",
+        "refusal": refusal,
+        "child_started": child is not None,
+        "recorded_at": verify_support.now(),
+        "doctor": doctor,
+        "identify": identify,
+        "child": child,
+        "tripwire": verify_support.tripwire_report(tripwire),
+    }
+
+
+def _start_instance(
+    run: verify_support.Run, fixture: verify_support.Fixture, tripwire: Any, started: dict[str, Any]
+) -> dict[str, Any]:
+    """Start the run-owned instance and wait for ready; a failure stops it and refuses.
+
+    ``started["child"]`` holds the child's identity as soon as the process
+    exists, so a caller that refuses can still report what it started.
+    """
+    process = subprocess.Popen(
+        [sys.executable, "-I", str(verify_support.INSTANCE), "--run-id", run.id],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        cwd=str(verify_support.repo_root()),
+        start_new_session=True,
+    )
+    child = {
+        "pid": process.pid,
+        "ppid": os.getpid(),
+        "started_at": verify_support.now(),
+        "state": "starting",
+        "instance_sha256": verify_support.file_digest(verify_support.INSTANCE),
+    }
+    started["child"] = child
+    run.manifest["child"] = child
+    run.write(verify_support.MANIFEST, run.manifest)
+    try:
+        parameters = json.dumps({"schema": verify_support.SCHEMA, "fixture": fixture.text})
+        try:
+            process.stdin.write(parameters.encode() + b"\n")
+            process.stdin.close()
+        except OSError:  # the instance already left; the loop below reports why
+            pass
+        deadline = time.monotonic() + READY_TIMEOUT_S
+        while not (run.dir / "ready.json").exists():
+            if process.poll() is not None:
+                failed = run.dir / "instance-failed.json"
+                stage = run.read("instance-failed.json") if failed.exists() else {}
+                refusal = stage.get("refusal", "instance_failed")
+                raise verify_support.Refusal(refusal, stage.get("stage"))
+            if time.monotonic() > deadline:
+                raise verify_support.Refusal("instance_start_timeout")
+            time.sleep(0.01)
+        ready = run.read("ready.json")
+        try:
+            answer = verify_support.identify(run, IDENTIFY_TIMEOUT_S)
+        except verify_support.Unreachable:
+            raise verify_support.Refusal("instance_unresponsive") from None
+        if (
+            ready["pid"] != process.pid
+            or answer.get("pid") != process.pid
+            or answer.get("run_id") != run.id
+        ):
+            raise verify_support.Refusal("instance_identity_mismatch")
+    except verify_support.Refusal:
+        # This process is our own child, so stopping it needs no attribution.
+        if process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=EXIT_TIMEOUT_S)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+        child["state"] = "failed"
+        run.write(verify_support.MANIFEST, run.manifest)
+        raise
+    child["state"] = "ready"
+    run.write(verify_support.MANIFEST, run.manifest)
+    return ready
+
+
+def command_launch(args: argparse.Namespace, tripwire: Any) -> dict[str, Any]:
+    """A launch that refuses anywhere still reports whether it started a child."""
+    started: dict[str, Any] = {"child": None}
+    try:
+        return _launch(args, tripwire, started)
+    except verify_support.Refusal as refusal:
+        refusal.extra.setdefault("child_started", started["child"] is not None)
+        raise
+
+
+def _launch(args: argparse.Namespace, tripwire: Any, started: dict[str, Any]) -> dict[str, Any]:
+    fixture = verify_support.load_fixture(args.fixture)
+    run = verify_support.create_run(args.run_id or verify_support.mint_run_id(), fixture)
+    doctor = None
+    try:
+        # launch.json carries its own tripwire block; the doctor block is the rest of preflight.
+        doctor = {
+            key: value
+            for key, value in verify_support.preflight(fixture, tripwire).items()
+            if key != "tripwire"
+        }
+        ready = _start_instance(run, fixture, tripwire, started)
+    except verify_support.Refusal as refusal:
+        child = started["child"]
+        run.write("launch.json", _launch_record(run, doctor, None, child, refusal.code, tripwire))
+        raise
+    identify = ready["identify"]
+    run.write(
+        "launch.json", _launch_record(run, doctor, identify, started["child"], None, tripwire)
+    )
+    return _report(
+        run,
+        run.read("launch.json"),
+        [
+            "pyproject.toml",
+            args.fixture,
+            "src/logicport_plugin/adapter.py",
+            "src/logicport_plugin/descriptor.json",
+            verify_support.ENTRY,
+            str(verify_support.INSTANCE.relative_to(verify_support.repo_root())),
+        ],
+        ["manifest.json", "launch.json", "ready.json"],
+    )
+
+
+def command_cleanup(args: argparse.Namespace, tripwire: Any) -> dict[str, Any]:
+    run = verify_support.open_run(args.run_id)
+    child = run.manifest["child"]
+    pid = child["pid"] if child else None
+    unharmed: dict[str, Any] = {
+        "child": None if pid is None else {"pid": pid, "exited": False, "stop": "none"}
+    }
+    held = verify_support.lock_held(run.dir)
+    live = pid is not None and child["state"] != "failed"
+    if live and held:
+        try:
+            answer = verify_support.identify(run, IDENTIFY_TIMEOUT_S)
+        except verify_support.Unreachable:
+            raise verify_support.Refusal("instance_unresponsive", f"pid {pid}", unharmed) from None
+        if answer.get("pid") != pid or answer.get("run_id") != run.id:
+            raise verify_support.Refusal("ownership_mismatch", f"pid {pid} answering", unharmed)
+    elif held:
+        raise verify_support.Refusal("ownership_unverifiable", extra=unharmed)
+    before = run.evidence()
+    stop = "already_exited" if pid is not None and not held else "none"
+    if live and held:
+        stop = "request"
+        try:
+            verify_support.control_request(run, {"op": "stop"}, STOP_TIMEOUT_S)
+        except verify_support.Unreachable:
+            raise verify_support.Refusal("instance_unresponsive", f"pid {pid}", unharmed) from None
+    if pid is not None:
+        deadline = time.monotonic() + EXIT_TIMEOUT_S
+        while verify_support.lock_held(run.dir) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        if verify_support.lock_held(run.dir) or not verify_support.process_gone(
+            pid, EXIT_TIMEOUT_S
+        ):
+            raise verify_support.Refusal("instance_still_present", f"pid {pid}", unharmed)
+    after = run.evidence()
+    refusal = None
+    try:
+        attempts = verify_support.tripwire_verdict(run)
+        state = "armed"
+    except verify_support.Refusal:
+        attempts, state = verify_support.attempts_seen(run), "unknown"
+        refusal = "tripwire_state_unknown"
+    expected_ready = run.read("launch.json")["status"] == "ready"
+    survived = all(after.get(name) == digest for name, digest in before.items()) and (
+        not expected_ready or "close.json" in after
+    )
+    if refusal is None and not survived:
+        refusal = "evidence_invalid"
+    record = {
+        "schema": verify_support.SCHEMA,
+        "run_id": run.id,
+        "command": "cleanup",
+        "status": "failed" if refusal else "cleaned",
+        "refusal": refusal,
+        "recorded_at": verify_support.now(),
+        "ownership": "verified",
+        "child": None if pid is None else {"pid": pid, "exited": True, "stop": stop},
+        "evidence": {"survived": survived, "records": sorted(after)},
+        "run": {"tripwire": state, "attempts": attempts},
+        "tripwire": verify_support.tripwire_report(tripwire),
+    }
+    run.write("cleanup.json", record)
+    if refusal:
+        extra = {"child": record["child"], "evidence": record["evidence"], "run": record["run"]}
+        raise verify_support.Refusal(refusal, extra=extra)
+    return _report(run, record, ["pyproject.toml"], ["cleanup.json"])
+
+
+COMMANDS = {"doctor": command_doctor, "launch": command_launch, "cleanup": command_cleanup}
 
 
 def _plain(report: dict[str, Any]) -> str:
@@ -155,6 +422,7 @@ def main(argv: list[str] | None = None) -> int:
         "detail": failure.detail,
         "fix": verify_support.REFUSAL_FIXES.get(failure.code, ""),
         "exit": 1,
+        **failure.extra,
         "tripwire": {
             "state": state["state"],
             "attempts": state["attempts"],
