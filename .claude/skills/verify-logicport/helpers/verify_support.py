@@ -46,12 +46,27 @@ SKILL_NAME = "verify-logicport"
 SKILL_VERSION = "1.0.0"
 SCHEMA = 1
 ISSUE_URL = "https://github.com/madeinoz67/plugin-logicport/issues"
-ENTRY = ".claude/skills/verify-logicport/helpers/verify_logicport.py"
 
 HELPERS = Path(__file__).resolve().parent
 SKILL_DIR = HELPERS.parent
 DEFAULT_FIXTURE = SKILL_DIR / "fixtures" / "capture-read-samples.json"
 INSTANCE = HELPERS / "verify_instance.py"
+
+#: The harness's own files, as a report names them.
+ENTRY = ".claude/skills/verify-logicport/helpers/verify_logicport.py"
+INSTANCE_ENTRY = ".claude/skills/verify-logicport/helpers/verify_instance.py"
+SUPPORT_ENTRY = ".claude/skills/verify-logicport/helpers/verify_support.py"
+TRIPWIRE_ENTRY = ".claude/skills/verify-logicport/helpers/verify_tripwire.py"
+#: The project files every command reads.
+READ_FILES = (
+    "pyproject.toml",
+    "src/logicport_plugin/adapter.py",
+    "src/logicport_plugin/descriptor.json",
+    ENTRY,
+    INSTANCE_ENTRY,
+    SUPPORT_ENTRY,
+    TRIPWIRE_ENTRY,
+)
 
 #: A ``sockaddr_un`` path is 104 bytes on macOS and 108 on Linux, and its
 #: last byte is the terminator. 100 keeps the control socket inside the run
@@ -73,6 +88,16 @@ LIVE_HOST_PACKAGE = "benchweave_sdk_server"
 _TRANSACTION_KINDS = ("ftdi_control", "stream_send", "stream_receive")
 _REPLY_KEYS = frozenset({"data", "sent"})
 _CAPTURE_INPUT_KEYS = ("column_count", "prescale", "trigger_word")
+#: What the capture record keeps of a ``read_samples`` result: integers and
+#: lists of integers, nothing free-form.
+CAPTURE_RESULT_KEYS = (
+    "column_count",
+    "page_base",
+    "trigger_position",
+    "columns",
+    "runs",
+    "total_samples",
+)
 _HEX = re.compile(r"(?:[0-9a-f]{2})+\Z")
 _SLUG = re.compile(r"[a-z0-9][a-z0-9-]{3,63}\Z")
 _RUN_ID = re.compile(r"[a-z0-9][a-z0-9-]{7,63}\Z")
@@ -134,6 +159,16 @@ REFUSAL_FIXES: dict[str, str] = {
     "adapter_unverifiable": "install this checkout in its own environment: uv sync --extra test",
     "binding_not_fixture_only": _in_clean_process(),
     "binding_unverifiable": _in_clean_process(),
+    "capture_already_driven": (
+        f"read .verify/<run-id>/capture.json, or start a new run: {ENTRY_COMMAND} launch"
+    ),
+    "capture_failed": (
+        f"read .verify/<run-id>/capture.json, then run: {ENTRY_COMMAND} doctor"
+    ),
+    "capture_mismatch": (
+        "the adapter's result differs from the fixture's expected result: read"
+        " .verify/<run-id>/capture.json, then check the adapter or the fixture"
+    ),
     "control_socket_path_too_long": (
         "pass a shorter --run-id, or run from a checkout with a shorter path"
     ),
@@ -144,6 +179,10 @@ REFUSAL_FIXES: dict[str, str] = {
         f"report the refusal code and the skill version at {ISSUE_URL}"
     ),
     "evidence_invalid": "start a new run; this run's records cannot be read",
+    "exchanges_not_consumed": (
+        "the adapter did not consume the fixture's script exactly: read"
+        " .verify/<run-id>/capture.json, then check the adapter or the fixture"
+    ),
     "fixture_invalid": (
         "run without --fixture to use the skill's own fixture, or repair the fixture file"
     ),
@@ -223,6 +262,14 @@ def repo_root() -> Path:
     return root
 
 
+def relative(path: str) -> str:
+    """A path as the report names it: relative to the checkout when it is inside it."""
+    try:
+        return str(Path(path).resolve().relative_to(repo_root()))
+    except (ValueError, OSError, Refusal):
+        return path
+
+
 def pinned_sdk_version(root: Path) -> str:
     """The exact SDK version ``pyproject.toml`` pins for the test extra."""
     try:
@@ -291,8 +338,8 @@ def _validate_expected(raw: object) -> dict[str, Any]:
     if not isinstance(raw, dict) or set(raw) != {"status", "result"} or raw["status"] != "ok":
         raise ValueError("expected holds status ok and a result")
     result = raw["result"]
-    if not isinstance(result, dict) or not result:
-        raise ValueError("the expected result is a non-empty object")
+    if not isinstance(result, dict) or set(CAPTURE_RESULT_KEYS) - set(result):
+        raise ValueError("the expected result holds the capture's integers and runs")
     for value in result.values():
         values = value if isinstance(value, list) else [value]
         if any(isinstance(item, bool) or not isinstance(item, int) for item in values):
@@ -552,6 +599,14 @@ _CONTROL_ATTEMPT = {
     "origin": "ident",
     "refused": "bool",
 }
+_CAPTURE_RESULT = {
+    "column_count": "int",
+    "page_base": "int",
+    "trigger_position": "int",
+    "columns": ("list", "int"),
+    "runs": ("list", "int"),
+    "total_samples": "int",
+}
 
 #: The field allowlist of every evidence record. A record with another field
 #: is refused before it is written.
@@ -613,6 +668,33 @@ EVIDENCE_FIELDS: dict[str, dict[str, Any]] = {
         "refused": "int",
         "reached_driver": "int",
         "attempts": ("list", _CONTROL_ATTEMPT),
+        "recorded_at": "iso",
+        "tripwire": _TRIPWIRE,
+    },
+    "capture.json": {
+        "schema": "int",
+        "run_id": "slug",
+        "feature": "enum:capture",
+        "action": "enum:read_samples",
+        "status": "enum:captured|failed",
+        "refusal": _REFUSAL,
+        "fixture": {"name": "slug", "sha256": "hex64"},
+        "result": ("null", _CAPTURE_RESULT),
+        "matches_expected": "bool",
+        "scripted": "int",
+        "transfers": "int",
+        "pending": "int",
+        "evidence": ("list", {"kind": "ident", "count": "int"}),
+        "recorded_at": "iso",
+        "tripwire": _TRIPWIRE,
+    },
+    "drive.json": {
+        "schema": "int",
+        "run_id": "slug",
+        "command": "enum:drive",
+        "feature": "enum:capture",
+        "status": "enum:captured|failed",
+        "refusal": _REFUSAL,
         "recorded_at": "iso",
         "tripwire": _TRIPWIRE,
     },
@@ -881,24 +963,30 @@ def tripwire_verdict(run: Run) -> int:
         armed = _reports_armed(launch, 0)
         accounted = 0
         if launch["status"] == "ready":
-            ready = run.read("ready.json")
-            close = run.read("close.json")
-            if (run.dir / "tripwire-control.json").exists():
+            control_path = run.dir / "tripwire-control.json"
+            if control_path.exists():
                 control = run.read("tripwire-control.json")
                 if control["status"] != "caught" or control["refused"] != control["attempted"]:
                     raise Refusal("tripwire_state_unknown")
                 accounted = control["refused"]
-            armed = (
-                armed
-                and _reports_armed(ready, 0)
-                and _reports_armed(close, accounted)
-                and close["status"] == "closed"
-            )
+            # Before or after the control, a record counts none or all of the accounted attempts.
+            for name in ("ready.json", "capture.json", "drive.json", "tripwire-control.json"):
+                if name == "ready.json" or (run.dir / name).exists():
+                    record = run.read(name)
+                    counts = (0,) if name == "ready.json" else (0, accounted)
+                    armed = armed and any(_reports_armed(record, n) for n in counts)
+            close = run.read("close.json")
+            armed = armed and _reports_armed(close, accounted) and close["status"] == "closed"
         if not armed:
             raise Refusal("tripwire_state_unknown")
     except Refusal as refusal:
         raise Refusal("tripwire_state_unknown", refusal.detail) from None
     return accounted
+
+
+def capture_summary(result: dict[str, Any]) -> dict[str, Any]:
+    """The part of a capture result the evidence keeps."""
+    return {key: result[key] for key in CAPTURE_RESULT_KEYS}
 
 
 def attempts_seen(run: Run) -> int:

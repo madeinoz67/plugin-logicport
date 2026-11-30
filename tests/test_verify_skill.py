@@ -45,6 +45,7 @@ OPTIONS = {
     "": {"--json", "--verbose"},
     "doctor": {"--fixture"},
     "launch": {"--run-id", "--fixture"},
+    "drive": {"--run-id", "--feature"},
     "tripwire-control": {"--run-id"},
     "cleanup": {"--run-id"},
 }
@@ -438,9 +439,9 @@ def digests(run_id):
     }
 
 
-def launched(run_id, **kwargs):
+def launched(run_id, *args, **kwargs):
     """A run with its instance ready, through the public launch."""
-    result = skill("launch", "--run-id", run_id, **kwargs)
+    result = skill("launch", "--run-id", run_id, *args, **kwargs)
     assert result.returncode == 0, result.stderr
     return report(result)
 
@@ -830,22 +831,32 @@ def test_a_run_whose_tripwire_records_cannot_be_read_fails_cleanup(run_id, tampe
     assert failed["refusal"] == "tripwire_state_unknown"
 
 
+def load_helper(monkeypatch, name):
+    """A helper module of the skill, loaded from its file: the skill is not an installed package.
+
+    The two unit checks use it. Every other test goes through the entry point.
+    """
+    path = SKILL / "helpers" / f"{name}.py"
+    spec = importlib.util.spec_from_file_location(f"verify_{name}_under_test", path)
+    module = importlib.util.module_from_spec(spec)
+    # dataclasses resolve annotations through sys.modules; the helpers import each other by name
+    monkeypatch.setitem(sys.modules, spec.name, module)
+    monkeypatch.setattr(sys, "path", [str(path.parent), *sys.path])
+    spec.loader.exec_module(module)
+    return module
+
+
 def test_the_control_stops_before_the_sdk_openers_when_a_load_is_not_refused(tmp_path, monkeypatch):
     """Unit check of the control's gate: the one branch an operator run must never show.
 
     A broken tripwire on a machine with the device attached must still not
     reach the SDK's device-open functions. A blind tripwire and stub driver
-    modules stand in for that here, so no real driver is loaded. This is the
-    only check that does not go through the entry point: the instance runs
-    under ``python -I`` and nothing from outside can break its tripwire.
+    modules stand in for that here, so no real driver is loaded. It is a
+    unit check because the instance runs under ``python -I``: nothing from
+    outside can break its tripwire, so the entry point cannot show this
+    branch.
     """
-    helpers = SKILL / "helpers"
-    spec = importlib.util.spec_from_file_location(
-        "verify_instance_under_test", helpers / "verify_instance.py"
-    )
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    sys.path.remove(str(helpers))  # the module puts its own directory first; undo that here
+    module = load_helper(monkeypatch, "verify_instance")
     armed = {"state": "armed", "attempts": 0, "reason": None}
     blind = SimpleNamespace(attempts=[], require_armed=lambda: armed)
     for name in ("pyftdi", "pyftdi.ftdi", "serial"):
@@ -866,6 +877,227 @@ def test_control_refuses_a_run_whose_instance_is_not_serving(run_id):
     body = refused(skill("tripwire-control", "--run-id", run_id), "instance_not_running")
     assert body["child"] == {"pid": body["child"]["pid"], "exited": False, "stop": "none"}
     assert digests(run_id) == before
+
+
+def driven(run_id, **kwargs):
+    """The capture feature of a ready run, through the public drive."""
+    result = skill("drive", "--run-id", run_id, "--feature", "capture", **kwargs)
+    assert result.returncode == 0, result.stderr
+    return report(result)
+
+
+def fixture_document(**changes):
+    document = json.loads(FIXTURE.read_text())
+    document.update(changes)
+    return document
+
+
+def test_drive_gives_the_expected_capture_and_consumes_every_exchange(run_id):
+    """AC-3: the mapped feature is driven through the mock and its proof is written and kept."""
+    launched(run_id)
+    body = driven(run_id)
+    assert body["status"] == "captured"
+    assert body["device_open_attempts"] == 0
+    assert body["evidence_dir"] == f".verify/{run_id}"
+    capture = without_times(record(run_id, "capture.json"))
+    assert capture == {
+        "schema": 1,
+        "run_id": run_id,
+        "feature": "capture",
+        "action": "read_samples",
+        "status": "captured",
+        "refusal": None,
+        "fixture": {
+            "name": "capture-read-samples",
+            "sha256": hashlib.sha256(FIXTURE.read_bytes()).hexdigest(),
+        },
+        "result": {
+            "column_count": 8,
+            "page_base": 1,
+            "trigger_position": 0,
+            "columns": [
+                17178820863,
+                17178820863,
+                17178820863,
+                12901656058,
+                17178820863,
+                12901656058,
+                17178820863,
+                12901656058,
+            ],
+            "runs": [0, 5, 0, 0, 0, 0, 0, 0],
+            "total_samples": 12,
+        },
+        "matches_expected": True,
+        "scripted": 33,
+        "transfers": 33,
+        "pending": 0,
+        "evidence": [{"kind": "logicport.capture_gate", "count": 1}],
+        "tripwire": ARMED,
+    }
+    assert without_times(record(run_id, "drive.json")) == {
+        "schema": 1,
+        "run_id": run_id,
+        "command": "drive",
+        "feature": "capture",
+        "status": "captured",
+        "refusal": None,
+        "tripwire": ARMED,
+    }
+    assert skill("cleanup", "--run-id", run_id).returncode == 0
+    kept = without_times(record(run_id, "capture.json"))
+    assert kept == capture, "the capture proof survives the cleanup"
+    assert record(run_id, "cleanup.json")["evidence"]["records"] == [
+        "capture.json", "close.json", "drive.json", "launch.json", "manifest.json", "ready.json",
+    ]
+
+
+@pytest.mark.parametrize(
+    "change, code",
+    [
+        pytest.param("truncated", "capture_failed", id="script-too-short"),
+        pytest.param("extended", "exchanges_not_consumed", id="script-too-long"),
+        pytest.param("wrong-expectation", "capture_mismatch", id="result-differs-from-expected"),
+    ],
+)
+def test_a_capture_that_leaves_an_exchange_or_misses_its_expectation_fails(
+    tmp_path, run_id, change, code
+):
+    """Consumption and the expected result are checked, not assumed."""
+    document = fixture_document()
+    if change == "truncated":
+        document["exchanges"] = document["exchanges"][:-1]
+    elif change == "extended":
+        document["exchanges"] = document["exchanges"] + document["exchanges"][-1:]
+    else:
+        document["expected"]["result"]["total_samples"] = 99
+    path = tmp_path / f"{change}.json"
+    path.write_text(json.dumps(document))
+    launched(run_id, "--fixture", str(path))
+    before = digests(run_id)
+    body = refused(skill("drive", "--run-id", run_id, "--feature", "capture"), code)
+    assert body["capture"]["status"] == "failed"
+    assert body["device_open_attempts"] == 0
+    failed = without_times(record(run_id, "capture.json"))
+    assert failed["refusal"] == code
+    assert failed["status"] == "failed"
+    assert failed["fixture"]["sha256"] == hashlib.sha256(path.read_bytes()).hexdigest()
+    assert digests(run_id)["ready.json"] == before["ready.json"]
+    assert skill("cleanup", "--run-id", run_id).returncode == 0
+
+
+def test_the_capture_feature_is_driven_once_per_run(run_id):
+    """The script is spent after one capture; a second drive would prove nothing."""
+    launched(run_id)
+    driven(run_id)
+    before = digests(run_id)
+    refused(skill("drive", "--run-id", run_id, "--feature", "capture"), "capture_already_driven")
+    assert digests(run_id) == before
+
+
+def test_drive_refuses_a_run_whose_instance_is_not_serving(run_id):
+    launched(run_id)
+    assert skill("cleanup", "--run-id", run_id).returncode == 0
+    refused(skill("drive", "--run-id", run_id, "--feature", "capture"), "instance_not_running")
+
+
+@pytest.mark.parametrize("name", ["capture.json", "drive.json"])
+def test_a_run_whose_capture_records_report_an_unknown_tripwire_fails_cleanup(run_id, name):
+    """The capture's own records join the verdict, not only the launch and the close."""
+    launched(run_id)
+    driven(run_id)
+    path = EVIDENCE_ROOT / run_id / name
+    document = json.loads(path.read_text())
+    document["tripwire"]["state"] = "unknown"
+    path.write_text(json.dumps(document))
+    result = skill("cleanup", "--run-id", run_id)
+    assert result.returncode == 1, result.stderr
+    assert report(result)["refusal"] == "tripwire_state_unknown"
+    assert instance_pids(run_id) == []
+    assert record(run_id, "cleanup.json")["status"] == "failed"
+
+
+def test_launch_reads_the_fixture_from_stdin(run_id):
+    result = skill("launch", "--run-id", run_id, "--fixture", "-", stdin=FIXTURE.read_text())
+    assert result.returncode == 0, result.stderr
+    assert record(run_id, "manifest.json")["binding"]["fixture_sha256"] == hashlib.sha256(
+        FIXTURE.read_bytes()
+    ).hexdigest()
+    assert driven(run_id)["status"] == "captured"
+    assert skill("cleanup", "--run-id", run_id).returncode == 0
+
+
+#: Synthetic credentials and host knobs. A real host would read the binding
+#: document and the bitstream path; the harness must ignore all of them.
+PRIVATE = {
+    "AWS_SECRET_ACCESS_KEY": "synthetic-" + "0123456789abcdef0123456789abcdef01234567",
+    "GITHUB_TOKEN": "ghp_" + "Synthetic0123456789abcdef0123456789abcdef01",
+    "LOGICPORT_CCF": "synthetic-ccf-path-do-not-read",
+    "BENCHWEAVE_STANDALONE_BINDINGS": "synthetic-bindings-document-do-not-read",
+}
+
+
+def test_evidence_holds_allowlisted_fields_and_no_credential_from_the_environment(run_id):
+    """AC-3/AC-4 evidence rules: allowlisted fields only, no credential, no path, no host knob."""
+    outputs = []
+    for command in (
+        ["launch", "--run-id", run_id],
+        ["tripwire-control", "--run-id", run_id],
+        ["drive", "--run-id", run_id, "--feature", "capture"],
+        ["cleanup", "--run-id", run_id],
+    ):
+        result = skill(*command, env=PRIVATE)
+        assert result.returncode == 0, result.stderr
+        assert result.stdout, command
+        outputs += [result.stdout, result.stderr]
+    run_dir = EVIDENCE_ROOT / run_id
+    files = sorted(entry for entry in run_dir.iterdir() if entry.suffix == ".json")
+    assert len(files) == 8
+    text = "".join(entry.read_text() for entry in files) + "".join(outputs)
+    for name, value in PRIVATE.items():
+        assert value not in text, f"{name} reached the evidence or the report"
+        assert name not in text, f"the name {name} reached the evidence or the report"
+    assert str(ROOT) not in "".join(entry.read_text() for entry in files), "a local path"
+    assert os.environ.get("HOME", "/nonexistent-home") not in text
+    # The control's attempts and the capture coexist in one run, each accounted for.
+    assert record(run_id, "capture.json")["tripwire"]["attempts"] == 4
+    cleanup = record(run_id, "cleanup.json")
+    assert cleanup["run"] == {"tripwire": "armed", "attempts": 4}
+    assert cleanup["evidence"]["survived"] is True
+
+
+def test_the_evidence_writer_refuses_a_field_outside_the_allowlist(tmp_path, monkeypatch):
+    """Unit check of the writer: the last gate before anything reaches the directory."""
+    support = load_helper(monkeypatch, "verify_support")
+    manifest = {
+        "schema": 1,
+        "run_id": "t-allowlist-000000",
+        "owner": {"uid": os.getuid(), "pid": os.getpid(), "created_at": support.now()},
+        "skill": {"name": "verify-logicport", "version": "1.0.0"},
+        "sdk_pin": "0.24.0",
+        "binding": {
+            "kind": "fixture",
+            "host": "benchweave_sdk.testing.MockHost",
+            "fixture": "capture-read-samples",
+            "fixture_sha256": hashlib.sha256(FIXTURE.read_bytes()).hexdigest(),
+        },
+        "child": None,
+    }
+    support.write_record(tmp_path, "manifest.json", manifest)
+    for intruder in (
+        {"environment": dict(PRIVATE)},
+        {"token": next(iter(PRIVATE.values()))},
+        {"owner": {**manifest["owner"], "user": "someone"}},
+        {"owner": {**manifest["owner"], "uid": "0"}},
+        {"binding": {**manifest["binding"], "fixture": "../" + "x" * 40}},
+    ):
+        with pytest.raises(support.Refusal) as refused_error:
+            support.write_record(tmp_path, "manifest.json", {**manifest, **intruder})
+        assert refused_error.value.code == "evidence_field_not_allowlisted"
+    assert json.loads((tmp_path / "manifest.json").read_text()) == manifest
+    # A refusal code with no fix entry cannot be persisted either.
+    with pytest.raises(support.Refusal):
+        support.write_record(tmp_path, "manifest.json", {**manifest, "run_id": None})
 
 
 @pytest.mark.parametrize(

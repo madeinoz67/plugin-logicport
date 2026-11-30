@@ -36,6 +36,7 @@ IDENTIFY_TIMEOUT_S = 5.0
 STOP_TIMEOUT_S = 10.0
 EXIT_TIMEOUT_S = 5.0
 CONTROL_TIMEOUT_S = 30.0
+DRIVE_TIMEOUT_S = 65.0
 
 EPILOG = """\
 exit codes: 0 passed, 1 refused or failed, 2 usage error
@@ -109,6 +110,18 @@ def build_parser() -> argparse.ArgumentParser:
     launch.add_argument(
         "--fixture", default=str(verify_support.DEFAULT_FIXTURE), metavar="FILE", help=FIXTURE_HELP
     )
+    drive = _command(
+        commands,
+        "drive",
+        "drive the capture feature through the run's instance and record the proof",
+        "Send the fixture's capture request to the run's instance. The capture passes only when"
+        " the adapter answers the fixture's expected result and consumes the script exactly."
+        " The instance must be serving; each feature is driven once per run.",
+    )
+    drive.add_argument("--run-id", required=True, metavar="ID", help=RUN_ID_HELP)
+    drive.add_argument(
+        "--feature", required=True, choices=["capture"], help="which feature to drive"
+    )
     control = _command(
         commands,
         "tripwire-control",
@@ -132,22 +145,24 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _files(reads: list[str], writes: list[str]) -> dict[str, list[str]]:
-    return {"reads": reads, "writes": writes}
-
-
 def _run_files(run: verify_support.Run, *names: str) -> list[str]:
     return [f"{verify_support.EVIDENCE_ROOT}/{run.id}/{name}" for name in names]
 
 
-def _report(run: verify_support.Run, record: dict[str, Any], reads: list[str], writes: list[str]):
+def _report(
+    run: verify_support.Run,
+    record: dict[str, Any],
+    writes: list[str],
+    fixture: str | None = None,
+) -> dict[str, Any]:
     """A command's stdout report: its evidence record, plus where the evidence is."""
     attempts = record["run"]["attempts"] if "run" in record else record["tripwire"]["attempts"]
+    reads = [*verify_support.READ_FILES, *([verify_support.relative(fixture)] if fixture else [])]
     return {
         **record,
         "evidence_dir": f"{verify_support.EVIDENCE_ROOT}/{run.id}",
         "device_open_attempts": attempts,
-        "files": _files(reads, _run_files(run, *writes)),
+        "files": {"reads": reads, "writes": _run_files(run, *writes)},
     }
 
 
@@ -161,15 +176,10 @@ def command_doctor(args: argparse.Namespace, tripwire: Any) -> dict[str, Any]:
         "refusal": None,
         "exit": 0,
         "skill": {"name": verify_support.SKILL_NAME, "version": verify_support.SKILL_VERSION},
-        "files": _files(
-            [
-                "pyproject.toml",
-                args.fixture,
-                "src/logicport_plugin/adapter.py",
-                "src/logicport_plugin/descriptor.json",
-            ],
-            [],
-        ),
+        "files": {
+            "reads": [*verify_support.READ_FILES, verify_support.relative(args.fixture)],
+            "writes": [],
+        },
         **checks,
     }
 
@@ -301,15 +311,8 @@ def _launch(args: argparse.Namespace, tripwire: Any, started: dict[str, Any]) ->
     return _report(
         run,
         run.read("launch.json"),
-        [
-            "pyproject.toml",
-            args.fixture,
-            "src/logicport_plugin/adapter.py",
-            "src/logicport_plugin/descriptor.json",
-            verify_support.ENTRY,
-            str(verify_support.INSTANCE.relative_to(verify_support.repo_root())),
-        ],
         ["manifest.json", "launch.json", "ready.json"],
+        args.fixture,
     )
 
 
@@ -359,18 +362,50 @@ def _ask(run: verify_support.Run, op: str, timeout: float) -> dict[str, Any]:
         ) from None
 
 
+def _require_ran(reply: dict[str, Any], seen: dict[str, Any]) -> None:
+    """Refuse when the instance declined the request itself, so nothing ran."""
+    if "status" not in reply:
+        code = str(reply.get("refusal", "instance_request_failed"))
+        raise verify_support.Refusal(code, extra=seen)
+
+
 def command_tripwire_control(args: argparse.Namespace, tripwire: Any) -> dict[str, Any]:
     """Make the deliberate synthetic device-open attempt inside the run's own instance."""
     run = verify_support.open_run(args.run_id)
     _require_serving(run)
     reply = _ask(run, "tripwire-control", CONTROL_TIMEOUT_S)
     seen = {"device_open_attempts": verify_support.attempts_seen(run)}
-    if reply.get("refusal"):
-        raise verify_support.Refusal(str(reply["refusal"]), extra=seen)
+    _require_ran(reply, seen)
     record = run.read("tripwire-control.json")
     if record["status"] != "caught":
         raise verify_support.Refusal("tripwire_not_caught", extra=seen)
-    return _report(run, record, ["pyproject.toml"], ["tripwire-control.json"])
+    return _report(run, record, ["tripwire-control.json"])
+
+
+def command_drive(args: argparse.Namespace, tripwire: Any) -> dict[str, Any]:
+    """Drive one mapped feature of the run's instance and record the command's status."""
+    run = verify_support.open_run(args.run_id)
+    _require_serving(run)
+    reply = _ask(run, "drive", DRIVE_TIMEOUT_S)
+    seen = {"device_open_attempts": verify_support.attempts_seen(run)}
+    _require_ran(reply, seen)
+    record = run.read("capture.json")
+    run.write(
+        "drive.json",
+        {
+            "schema": verify_support.SCHEMA,
+            "run_id": run.id,
+            "command": "drive",
+            "feature": "capture",
+            "status": record["status"],
+            "refusal": record["refusal"],
+            "recorded_at": verify_support.now(),
+            "tripwire": verify_support.tripwire_report(tripwire),
+        },
+    )
+    if record["status"] != "captured":
+        raise verify_support.Refusal(str(record["refusal"]), extra={**seen, "capture": record})
+    return _report(run, record, ["capture.json", "drive.json"])
 
 
 def command_cleanup(args: argparse.Namespace, tripwire: Any) -> dict[str, Any]:
@@ -420,12 +455,13 @@ def command_cleanup(args: argparse.Namespace, tripwire: Any) -> dict[str, Any]:
     if refusal:
         extra = {"child": record["child"], "evidence": record["evidence"], "run": record["run"]}
         raise verify_support.Refusal(refusal, extra=extra)
-    return _report(run, record, ["pyproject.toml"], ["cleanup.json"])
+    return _report(run, record, ["cleanup.json"])
 
 
 COMMANDS = {
     "doctor": command_doctor,
     "launch": command_launch,
+    "drive": command_drive,
     "tripwire-control": command_tripwire_control,
     "cleanup": command_cleanup,
 }

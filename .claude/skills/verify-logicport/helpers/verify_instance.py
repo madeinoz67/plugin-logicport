@@ -72,6 +72,7 @@ class Instance:
         self.descriptor: dict[str, Any] = {}
         self.stopped: asyncio.Future[None] | None = None
         self.controlled = False
+        self.driven = False
         self.exit_code = 1
         self.busy = asyncio.Lock()
 
@@ -226,6 +227,61 @@ def tripwire_control(instance: Instance) -> dict[str, Any]:
     }
 
 
+async def capture(instance: Instance, op: str) -> dict[str, Any]:
+    """Drive the capture feature once: the fixture's request through the real adapter.
+
+    The capture passes only when the adapter answers the fixture's expected
+    result and consumes the script exactly. The mock's own exception on an
+    unexpected transfer is a capture failure like any other.
+    """
+    if instance.driven:
+        return {"op": op, "refusal": "capture_already_driven"}
+    instance.driven = True
+    fixture, host = instance.fixture, instance.host
+    request = json.loads(json.dumps(fixture.request))
+    context = instance.context(request["operation_id"], request["verb"])
+    before = len(host.transfers)
+    try:
+        envelope = await instance.adapter.execute(request, context)
+    except Exception:
+        envelope = {}
+    data = envelope.get("data") if envelope.get("status") == "ok" else None
+    result = data.get("result") if isinstance(data, dict) else None
+    matched = isinstance(result, dict) and result == fixture.expected["result"]
+    transfers, pending = len(host.transfers) - before, host.pending
+    refusal = None
+    if not matched:
+        refusal = "capture_mismatch" if isinstance(result, dict) else "capture_failed"
+    elif transfers != len(fixture.exchanges) or pending != 0:
+        refusal = "exchanges_not_consumed"
+    tripwire = instance.tripwire_block()
+    if tripwire is None:
+        refusal = "tripwire_state_unknown"
+    kinds: dict[str, int] = {}
+    for entry in host.evidence:
+        kinds[str(entry.get("kind"))] = kinds.get(str(entry.get("kind")), 0) + 1
+    keep = not set(verify_support.CAPTURE_RESULT_KEYS) - set(result or {})
+    record = {
+        "schema": verify_support.SCHEMA,
+        "run_id": instance.run.id,
+        "feature": "capture",
+        "action": "read_samples",
+        "status": "failed" if refusal else "captured",
+        "refusal": refusal,
+        "fixture": {"name": fixture.name, "sha256": fixture.sha256},
+        "result": verify_support.capture_summary(result) if keep else None,
+        "matches_expected": matched,
+        "scripted": len(fixture.exchanges),
+        "transfers": transfers,
+        "pending": pending,
+        "evidence": [{"kind": kind, "count": kinds[kind]} for kind in sorted(kinds)],
+        "recorded_at": verify_support.now(),
+        "tripwire": tripwire,
+    }
+    instance.run.write("capture.json", record)
+    return {"op": op, "status": record["status"], "refusal": refusal}
+
+
 async def stop(instance: Instance, reason: str = "stop") -> dict[str, Any]:
     """Close the adapter as the SDK host does and record it; the reply is sent before the exit."""
     record = {
@@ -282,6 +338,9 @@ async def dispatch(instance: Instance, request: Any) -> dict[str, Any]:
     if op == "tripwire-control":
         async with instance.busy:
             return await control(instance, op)
+    if op == "drive":
+        async with instance.busy:
+            return await capture(instance, op)
     return {"op": op, "refusal": "instance_request_unknown"}
 
 
