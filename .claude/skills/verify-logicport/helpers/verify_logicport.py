@@ -26,9 +26,11 @@ import traceback
 from pathlib import Path
 from typing import Any, NoReturn
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+_HERE = str(Path(__file__).resolve().parent)
+if _HERE not in sys.path:  # -I and -P keep the script's directory off sys.path
+    sys.path.insert(0, _HERE)
 
-import verify_support  # noqa: E402  (the script directory is not on sys.path under -I or -P)
+import verify_support  # noqa: E402  (it is the sibling the lines above made importable)
 import verify_tripwire  # noqa: E402
 
 READY_TIMEOUT_S = 30.0

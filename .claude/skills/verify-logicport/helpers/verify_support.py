@@ -427,8 +427,7 @@ def fixture_host_class() -> type:
 
 def require_no_live_host() -> None:
     """The standalone host package has its own route to devices; it is never loaded here."""
-    live = (LIVE_HOST_PACKAGE, f"{LIVE_HOST_PACKAGE}.")
-    if any(name.startswith(live) for name in sys.modules):
+    if any(name.startswith(LIVE_HOST_PACKAGE) for name in sys.modules):
         raise Refusal("live_host_loaded")
 
 
@@ -516,9 +515,6 @@ def preflight(fixture: Fixture, tripwire: DeviceOpenTripwire) -> dict[str, Any]:
         "control_socket": {"headroom_bytes": headroom},
         "tripwire": tripwire_report(tripwire),
     }
-
-
-# --- evidence: the field allowlist ------------------------------------------
 
 
 def _violation(spec: Any, value: Any) -> str | None:
@@ -734,6 +730,10 @@ def _write_private(path: Path, text: str) -> None:
 
 
 def write_record(run_dir: Path, name: str, record: dict[str, Any]) -> None:
+    """Write one evidence record.
+
+    A field outside the allowlist refuses before anything is written.
+    """
     violation = _violation(EVIDENCE_FIELDS[name], record)
     if violation:
         raise Refusal("evidence_field_not_allowlisted", f"{name} {violation}")
@@ -760,9 +760,6 @@ def file_digest(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-# --- the run directory: ownership and the manifest --------------------------
-
-
 @dataclass
 class Run:
     """One verification run: its directory and its manifest."""
@@ -778,7 +775,11 @@ class Run:
         write_record(self.dir, name, record)
 
     def evidence(self) -> dict[str, str]:
-        """Name and digest of every evidence record present."""
+        """Name and digest of every evidence record present.
+
+        ``cleanup.json`` is left out: a second cleanup replaces it, and the
+        question it answers is whether the other records survived.
+        """
         return {
             entry.name: file_digest(entry)
             for entry in sorted(self.dir.iterdir())
@@ -837,6 +838,21 @@ def create_run(run_id: str, fixture: Fixture) -> Run:
     """
     check_run_id(run_id)
     run_dir = repo_root() / EVIDENCE_ROOT / run_id
+    host_name = f"{HOST_MODULE}.{HOST_CLASS}"
+    manifest = {
+        "schema": SCHEMA,
+        "run_id": run_id,
+        "owner": {"uid": os.getuid(), "pid": os.getpid(), "created_at": now()},
+        "skill": {"name": SKILL_NAME, "version": SKILL_VERSION},
+        "sdk_pin": pinned_sdk_version(repo_root()),
+        "binding": {
+            "kind": "fixture",
+            "host": host_name,
+            "fixture": fixture.name,
+            "fixture_sha256": fixture.sha256,
+        },
+        "child": None,
+    }
     try:
         os.mkdir(run_dir.parent, 0o700)
     except FileExistsError:
@@ -853,27 +869,9 @@ def create_run(run_id: str, fixture: Fixture) -> Run:
         run.write(MANIFEST, run.manifest)
         return run
     _require_private(run_dir)
-    host_name = f"{HOST_MODULE}.{HOST_CLASS}"
-    manifest = {
-        "schema": SCHEMA,
-        "run_id": run_id,
-        "owner": {"uid": os.getuid(), "pid": os.getpid(), "created_at": now()},
-        "skill": {"name": SKILL_NAME, "version": SKILL_VERSION},
-        "sdk_pin": pinned_sdk_version(repo_root()),
-        "binding": {
-            "kind": "fixture",
-            "host": host_name,
-            "fixture": fixture.name,
-            "fixture_sha256": fixture.sha256,
-        },
-        "child": None,
-    }
     run = Run(run_id, run_dir, manifest)
     run.write(MANIFEST, manifest)
     return run
-
-
-# --- the run-owned instance: lock, control channel, liveness ----------------
 
 
 def lock_held(run_dir: Path) -> bool:
