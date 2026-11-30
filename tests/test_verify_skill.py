@@ -504,7 +504,9 @@ def test_launch_reports_ready_only_after_open_and_the_static_identify(run_id):
     }
     launch = without_times(record(run_id, "launch.json"))
     headroom = launch["doctor"].pop("control_socket")["headroom_bytes"]
-    assert 0 < headroom <= 64
+    # Only the sign holds on every checkout: the room depends on its path length.
+    # The upper calibration runs where a fixture fixes that length, in the minted-run test.
+    assert headroom > 0
     assert launch == {
         "schema": 1,
         "run_id": run_id,
