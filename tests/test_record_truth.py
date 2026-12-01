@@ -213,3 +213,16 @@ def test_frequency_descriptions_grade_the_evidence_per_the_record():
     )
     for select in "bcd":
         assert "selects 1 to 31 read zero" in _flat(descriptions[f"frequency_{select}"]), select
+
+
+def test_summary_no_longer_lists_the_page_bits_as_open():
+    """protocol.md's open items still said the page-bits decomposition was
+    open and that the discriminating experiment "has not been taken". It was
+    taken on 2026-10-28/29: the page select is a C3 frame carrying addr >> 16.
+    f85452d corrected protocol.py and wire_plan.py; the summary was left."""
+    summary = _flat(_package_text("protocol.md"))
+    assert "an owner-watched step that has not been taken" not in summary
+    assert "`segment_of` and `wire_address` in `protocol.py`" in summary
+    # Held to the code: the two halves the summary names.
+    assert proto.segment_of(proto.REG_STATUS) == 0x0010
+    assert proto.wire_address(proto.REG_STATUS) == 0x0000

@@ -383,19 +383,21 @@ mock, with the mux-write side effect declared through
   command through `usbWriteByte`; the byte value is not decoded) and the
   Hz-to-rate-value conversion.
 - Wire encoding of the trigger word, write pointer and housekeeping pages
-  (low-16 collides with other documented pages).
+  (the low-16 collision named here is resolved by the `C3` page select;
+  see the corrected page-bits item below).
 - Acquisition arm/re-arm writes (record section 5a: StartAcquisition is
   not decoded) and the sample-mode byte's destination.
 - The second ping-pong page's address uses an assumed `0x400` stride.
-- The page bits of the register-address decomposition: the record's
-  page-qualified addresses encode low-16 here, and several families
-  collide on the low word (status and counter select both reduce to
-  0x0000; sequencer segments share every offset word) — `wire_address`
-  in `protocol.py` is the single place to fix when a live probe pins the
-  decomposition. The 2026-10-26 read-only probes could not discriminate
-  it (identical zero-data replies at every probed address); the
-  discriminating experiment is a register write followed by a read-back,
-  an owner-watched step that has not been taken.
+- (Corrected 2026-12-01, issue #562 item 1: no longer open.) The page
+  bits of the register-address decomposition. A `C3` frame carrying
+  `addr >> 16` selects the page and the C1/C2 word carries the low 16
+  bits, so the families that share a low word (status `0x100000` and
+  counter select `0x40000000` both reduce to `0x0000`; sequencer segments
+  share every offset word) are told apart one frame earlier. The
+  discriminating experiment, a register write followed by a read-back, was
+  taken on 2026-10-28 and 2026-10-29: four pages were exercised live and
+  every `C3` acked in grammar. `segment_of` and `wire_address` in
+  `protocol.py` are the two halves of that encoding.
 
 Each open item is a named constant in `protocol.py`
 (`RATE_COMMAND_PAYLOAD`; corrected 2026-12-01, issue #562 item 1: this
