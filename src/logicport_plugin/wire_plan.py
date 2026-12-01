@@ -1,13 +1,26 @@
 """The decoded wire model as data (docs addenda 5 and 6, 2026-10-27/28).
 
-The reverse-engineering decode settled what the C1/C2 frames carry: the
-16-bit field is the SAMPLE-RATE word (low byte first), not an address.
-There is no register, page or per-cell address anywhere on the wire;
-command identity is sequence position plus payload size only. This
-module expresses that model as pure functions — frame builders reusing
-``protocol``'s, the vendor's dispatcher send order, the one-byte status
-decode, the two sample-read plans with explicit counts, and the column
-decoders for both read modes.
+SUPERSEDED BY HARDWARE 2026-10-29, kept as the record of a wrong turn.
+Addenda 5/6 concluded the 16-bit C1/C2 field is the SAMPLE-RATE word and
+that no register, page or cell address exists anywhere on the wire. That
+is refuted: the 2026-10-28/29 write-then-read-back experiment proved the
+page select is a C3 frame carrying ``addr >> 16``, with the low 16 bits
+in the C1/C2 address word (``protocol.wire_address`` /
+``protocol.segment_of``). Four pages were exercised live and every C3
+acked in grammar. The addenda model survives here as a description of the
+frame grammar it did get right — drains, timeouts, send order, the two
+read plans, the column decoders — not of addressing.
+
+The status decode is not on that list. Addendum 6's status-bit table
+(``decode_status`` below, bit 0 capture complete) is the reading this
+package retracts (#562, 2026-10-26): the byte the probes read where a
+status byte was expected was the command counter, and no capture-complete
+or phase semantics are proven on the adapter's path. Nothing outside this
+module's own tests calls ``decode_status``.
+
+Nothing in this module is imported by the adapter's live path; the
+register model the adapter runs is in ``protocol`` and ``adapter``. Treat
+this file as history, not as a competing model to reconcile.
 
 No device I/O. Timeouts and drain sizes are constants a caller hands to
 its transport; nothing here performs or schedules a transfer.

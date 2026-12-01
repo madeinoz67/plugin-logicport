@@ -1,7 +1,7 @@
 {
   "contract_version": "0.4.0",
   "plugin_id": "intronix.logicport",
-  "descriptor_sha256": "0f524f80f8b2066100a7eaf11f27005998e712254aa6ec67f7ba943200912599",
+  "descriptor_sha256": "8b8e3070e9712d63f2809ea242608af1cc2368d96705c2110e016edebd8201ce",
   "bindings": [
     {
       "id": "capture",

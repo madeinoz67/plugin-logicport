@@ -107,9 +107,9 @@ _PRIME_PACE_S = 0.07
 
 _FPGA_POLL_TIMEOUT_MS_DEFAULT = 1000
 
-#: After a C3 frame the adapter drains at most this many reply bytes
-#: without an exact-length contract (fold R3; a C3 ACK, if the device
-#: sends one, is expected to be the 3-byte shape — headroom only).
+#: The class abort's drain after a C3 frame takes at most this many reply
+#: bytes without an exact-length contract (fold R3 posture; the C3 ACK is
+#: the proven 3-byte shape, so the bound is headroom). See ``_c3_drain``.
 _C3_DRAIN_MAX_BYTES = 8
 
 #: Pin-poll pacing (fold R17): the pin byte answers on the device's
@@ -1116,19 +1116,23 @@ class Plugin:
         return frame
 
     async def _c3_drain(self, context) -> None:
-        """Bounded quiet-tolerant drain after a C3 frame (fold R3).
+        """Bounded quiet-tolerant drain after a C3 frame (fold R3 posture).
 
-        The C3 reply shape is UNPROVEN — the 2026-10-26 probe never sent
-        C3 — so nothing here is parsed. The drain takes whatever the device
-        has already delivered (at most ``_C3_DRAIN_MAX_BYTES``; the budget
-        is the transport's own receive timeout, the old quiet-tolerant
-        shape: no exact byte count) and records the byte count as evidence.
+        What the code does today: nothing here is parsed. The drain takes
+        whatever the device has already delivered (at most
+        ``_C3_DRAIN_MAX_BYTES``; the budget is the transport's own receive
+        timeout, no exact byte count) and records the byte count as
+        evidence. ``_class_abort`` is its only caller. Every write path
+        selects a page through ``_select_segment`` instead, which parses
+        the proven three-byte ACK (``parse_c3_ack``) and advances the
+        counter.
 
-        The drain NEVER advances the counter view: if the device does ACK
-        C3 frames with a counter advance, the next parsed reply will
-        register a counter gap — that gap evidence is what surfaces the
-        true C3 reply shape on hardware (honest by design; disclosed in
-        protocol.md).
+        The drain never advances the counter view, and the device does
+        advance its counter on a C3, so a drained ACK leaves the view one
+        behind and the next parsed reply raises a phantom gap. That the
+        abort path still drains is an open question about that path's code,
+        tracked outside issue #562 item 1. This docstring records the code;
+        it does not settle what an abort should send.
         """
         raw = await self._receive(context, _C3_DRAIN_MAX_BYTES, None)
         await self.services.record_evidence(
@@ -1644,7 +1648,9 @@ class Plugin:
         remaining()
         await context.mark_dispatch_started()
         await self._send_frame(proto.frame_c3((self._rate_word or 0) & 0xFFFF), context)
-        # Fold R3: the C3 reply shape is unproven — drain, never parse.
+        # Fold R3 posture: the reply is drained, not parsed (see _c3_drain).
+        # The three-byte C3 ACK grammar is proven; that this path still
+        # drains is tracked outside issue #562 item 1.
         await self._c3_drain(context)
         self._acquisitions.pop(inputs["acquisition_id"], None)
         return {

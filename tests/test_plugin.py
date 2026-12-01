@@ -19,7 +19,7 @@ from benchweave_sdk.testing import MockContext, MockHost
 from benchweave_sdk.validation import validate_result
 
 from logicport_plugin import adapter, protocol as proto
-from logicport_plugin.adapter import create_plugin
+from logicport_plugin.adapter import _FREQUENCY_SLOTS, create_plugin
 
 import os
 
@@ -461,6 +461,57 @@ def test_c3_ack_is_parsed_and_advances_the_counter():
     asyncio.run(run())
 
 
+def test_a_page_select_never_leaves_without_its_priming_write():
+    """A C3 select goes out only together with the write that primes its page.
+
+    Record addendum 32, rule 1: ``C3`` followed straight by a read "is
+    exactly the shape both device deaths followed". ``_select_segment``
+    refuses a select that has no priming write, and nothing is transmitted.
+    No test covered that refusal: disabling it left the whole suite green.
+    """
+    async def run():
+        host = MockHost([])  # nothing scripted: any transfer faults
+        plugin = create_plugin()
+        context = MockContext("op-1", deadline_monotonic=20.0)
+        await plugin.open(_descriptor(), host, context)
+        await context.mark_dispatch_started()
+        with pytest.raises(adapter._UnprimedSegment, match="no write to prime"):
+            await plugin._select_segment(context, 0x0010)
+        assert host.transfers == []
+        assert plugin._segment is None  # the adapter's cache view is unchanged
+        await plugin.close(context)
+    asyncio.run(run())
+
+
+def test_a_page_select_is_sent_on_page_change_only():
+    """The device keeps one cached segment, and so does the adapter. A second
+    select on the page already selected transmits nothing (protocol.md, wire
+    framing: "selects are sent on page change only").
+
+    No test selected the same page twice, so making _select_segment ignore
+    its cache left the whole suite green.
+    """
+    async def run():
+        host = MockHost(
+            [*_frame_send(proto.frame_c3(0x0010)),
+             _exchange(proto.stream_receive(3, 3), {"data": b"\xc3\x00\x5a"}),
+             *_frame_send(proto.frame_c1(0x0003, b"\x00")), _exact_ack(0x5B)]
+        )
+        plugin = create_plugin()
+        context = MockContext("op-1", deadline_monotonic=20.0)
+        await plugin.open(_descriptor(), host, context)
+        await context.mark_dispatch_started()
+        prime = proto.frame_c1(0x0003, b"\x00")
+        await plugin._select_segment(context, 0x0010, prime_frame=prime)
+        host.assert_complete()
+        served = len(host.transfers)
+        await plugin._select_segment(context, 0x0010, prime_frame=prime)  # cache agrees
+        assert len(host.transfers) == served
+        assert plugin._last_counter == 0x5B  # nothing answered: nothing was sent
+        await plugin.close(context)
+    asyncio.run(run())
+
+
 def test_invoke_set_trigger_sends_the_proven_chain():
     """The masks are decoded (full_load.c: seg 0x0100, offsets 0x0003/0x0008)
     and the writes go through the selecting priming write — select, mask A,
@@ -872,6 +923,56 @@ def test_configure_fpga_done_asserted_still_ok(tmp_path, monkeypatch):
         assert outcome["resync_ok"] is True
         assert outcome["attempts"] == 1
         host.assert_complete()
+        await plugin.close(context)
+    asyncio.run(run())
+
+
+def test_configure_fpga_pass_fails_when_init_never_asserts(tmp_path, monkeypatch):
+    """An FPGA pass whose INIT pin never asserts is a failed pass.
+
+    Section 5 step 8 gates the bitstream on INIT. The pass must stop at the
+    INIT poll: no bitstream chunk goes out and the DONE poll is never
+    reached. With the attempt budget spent the action reports
+    TRANSPORT_ERROR with an uncertain outcome (the prologue was already
+    transmitted). It must never report ``init_asserted: true`` for a pass
+    that streamed without INIT.
+    """
+    ccf_path, digest = _synthetic_ccf(tmp_path)  # slot 7: 8208 bytes, one chunk
+    monkeypatch.setattr(proto, "CCF_SHA256", digest)
+
+    async def run():
+        host = _AdvancingPinsHost(
+            _unconfigure_prologue()
+            + [
+                _exchange(proto.ftdi_purge("rx"), {}),
+                _exchange(proto.ftdi_set_bitmode(proto.BITMODE_RESET, proto.BITMODE_RESET), {}),
+                _exchange(proto.ftdi_set_bitmode(proto.BITBANG_MASK_FPGA, proto.BITMODE_BITBANG), {}),
+                _exchange(proto.stream_send(bytes([proto.FPGA_PULSE_START])), {}),
+                _exchange(proto.ftdi_read_pins(), {"data": b"\x00"}),  # DONE cleared
+                _exchange(proto.stream_send(bytes([proto.FPGA_BITSTREAM_START])), {}),
+                _exchange(proto.ftdi_read_pins(), {"data": b"\x00"}),  # INIT stays low
+            ]
+        )
+        plugin = create_plugin()
+        context = MockContext("op-1", deadline_monotonic=300.0)
+        await plugin.open(_descriptor(), host, context)
+        request = _request(
+            "invoke",
+            {"action_id": "configure_fpga", "input": {"ccf_path": ccf_path, "attempts": 1}},
+        )
+        try:
+            result = await plugin.execute(request, context)
+        except AssertionError as exc:
+            # ConformanceError: the mock refused a transfer the script does
+            # not carry, which here means the pass went past the INIT poll.
+            pytest.fail(f"the pass went past the INIT poll: {exc}")
+        validate_result(result, request)
+        assert result["status"] == "unknown"
+        assert result["error"]["code"] == "TRANSPORT_ERROR"
+        assert host.pending == 0  # nothing followed the INIT poll
+        sent = [tx["data"] for tx in host.transfers if tx.get("kind") == "stream_send"]
+        # The prologue pair and the two pulses; no bitstream chunk.
+        assert [len(frame) for frame in sent] == [5, 6, 1, 1]
         await plugin.close(context)
     asyncio.run(run())
 
@@ -1869,6 +1970,29 @@ class _ParkOnNthHost(MockHost):
         return await super().transfer(transaction, context)
 
 
+async def _until_parked(host, task, served=3):
+    """Yield until the host has served ``served`` transfers, or ``task`` ends.
+
+    Bounded on purpose: under a mutant that ends read A before its park
+    point an unbounded loop never exits, and the suite hangs instead of
+    failing (observed under a mutant that removes the counter select write).
+    """
+    for _ in range(10_000):
+        if host._served >= served or task.done():
+            return
+        await asyncio.sleep(0)
+    pytest.fail(f"the host never served {served} transfers")
+
+
+def _operation_runs(offered):
+    """The operation ids in offer order, consecutive repeats collapsed."""
+    return [
+        operation
+        for index, operation in enumerate(offered)
+        if index == 0 or offered[index - 1] != operation
+    ]
+
+
 def test_counter_reads_are_serialized():
     """One read-select-read sequence cannot interleave with another.
 
@@ -1892,8 +2016,8 @@ def test_counter_reads_are_serialized():
                 _request("read", {"parameter": "frequency_a"}, operation_id="op-a"), context_a
             )
         )
-        while host._served < 3:
-            await asyncio.sleep(0)  # A is parked inside its first gate exchange
+        await _until_parked(host, task_a)  # A is parked before its select ACK is served
+        assert not task_a.done(), "read A ended before its park point"
         task_b = asyncio.create_task(
             plugin.execute(
                 _request("read", {"parameter": "frequency_b"}, operation_id="op-b"), context_b
@@ -1908,6 +2032,75 @@ def test_counter_reads_are_serialized():
         assert result_b["data"]["parameter"] == "frequency_b"
         assert result_a["data"]["value"] == 1234560
         assert result_b["data"]["value"] == 1234560
+        host.assert_complete()
+        await plugin.close(context_a)
+    asyncio.run(run())
+
+
+class _OfferLogHost(_ParkOnNthHost):
+    """Also record the operation that offered every transfer, served or not."""
+
+    def __init__(self, exchanges, park_before):
+        super().__init__(exchanges, park_before)
+        self.offered: list[str] = []
+
+    async def transfer(self, transaction, context):
+        self.offered.append(context.operation_id)
+        return await super().transfer(transaction, context)
+
+
+def test_read_counter_action_does_not_interleave_with_a_counter_read():
+    """The ``read_counter`` action holds the counter lock across its sweep.
+
+    ``test_counter_reads_are_serialized`` pins the lock in ``_read_frequency``.
+    This pins the other hold, in ``_action_read_counter``, which no test
+    covered: removing that lock alone left the whole suite green. The
+    counter is a multiplexer, so a sweep that interleaves with a single read
+    would tag the wrong channel's count ``quality: "valid"``.
+
+    Read A is parked inside its select exchange. The action starts while A
+    is suspended and must offer no transfer until A's whole
+    select/gate/count sequence is done; then its own four-channel sweep
+    runs as one unbroken run and continues A's command counter.
+    """
+    async def run():
+        host = _OfferLogHost(
+            _freq_script(0, 0x4F)  # read frequency_a: 9 transfers
+            + _freq_script(0, 0x52)
+            + _freq_script(1, 0x55)
+            + _freq_script(2, 0x58)
+            + _freq_script(3, 0x5B),  # the action's sweep: 36 transfers
+            park_before=3,
+        )
+        release = asyncio.get_running_loop().create_future()
+        host._release = release
+        plugin = create_plugin()
+        context_a = MockContext("op-a", deadline_monotonic=20.0)
+        await plugin.open(_descriptor(), host, context_a)
+        context_b = MockContext("op-b", deadline_monotonic=60.0)
+        task_a = asyncio.create_task(
+            plugin.execute(
+                _request("read", {"parameter": "frequency_a"}, operation_id="op-a"), context_a
+            )
+        )
+        await _until_parked(host, task_a)
+        assert not task_a.done(), "read A ended before its park point"
+        task_b = asyncio.create_task(
+            plugin.execute(
+                _request("invoke", {"action_id": "read_counter", "input": {}}, operation_id="op-b"),
+                context_b,
+            )
+        )
+        await asyncio.sleep(0)  # B runs to its next await: the lock acquire
+        offered_while_parked = len(host.offered)
+        release.set_result(None)  # A resumes and finishes its sequence
+        result_a, result_b = await asyncio.gather(task_a, task_b, return_exceptions=True)
+        assert offered_while_parked == 3, f"the action offered a transfer inside the read: {host.offered}"
+        assert _operation_runs(host.offered) == ["op-a", "op-b"], _operation_runs(host.offered)
+        assert not isinstance(result_a, BaseException) and result_a["status"] == "ok", result_a
+        assert not isinstance(result_b, BaseException) and result_b["status"] == "ok", result_b
+        assert result_a["data"]["parameter"] == "frequency_a"
+        assert set(result_b["data"]["result"]["frequencies_hz"]) == set(_FREQUENCY_SLOTS)
         host.assert_complete()
         await plugin.close(context_a)
     asyncio.run(run())

@@ -5,6 +5,21 @@ maintained outside this repository. Source binary: `LogicPort.exe`
 v3.4.0.2371, SHA-256 `343745f3300c77a7c3c28b370c1ed34416810ec000aa5fd2d79cfe73e3aaa868`.
 The tests in `tests/test_wire_plan.py` pin the facts below.
 
+> **SUPERSEDED IN PART (issue #562, item 1).** The addressing claim below
+> is refuted. Addendum 5 says "There is no page, no register offset, and no
+> per-cell address anywhere in the frame" and that the `C3` command "is not
+> a page select". The 2026-10-28/29 write-then-read-back experiment proved
+> the opposite: the page select is a `C3` frame carrying `addr >> 16`, with
+> the low 16 bits in the `C1`/`C2` address word. Four pages were exercised
+> live and every `C3` acked in grammar (record: "Section 5d addendum,
+> 2026-10-28 evening: the arming chain is hardware-validated", and Session
+> findings addendum 26). The status-bit table of addendum 6 is the reading
+> the package retracts (#562, 2026-10-26). The text below is kept verbatim
+> as history, and `tests/test_wire_plan.py` pins that text's model as
+> written, not the hardware's. `src/logicport_plugin/wire_plan.py`
+> implements the same model and carries the same marker; nothing on the
+> adapter's path imports it.
+
 ## Diagrams
 
 ![Wire frames](diagrams/logicport-frames.drawio.png)

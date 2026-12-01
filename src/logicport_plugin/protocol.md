@@ -65,17 +65,18 @@ this block; the adapter implements this block:
   evidence, never interpreted. The `AUX_SEMANTICS` slot in `protocol.py`
   holds the register-slot `None` until a probe observes meaning (fold
   R10).
-- The C3 stop frame's reply shape is UNPROVEN — the 2026-10-26 probe
-  never sent C3, so the probes observed no C3 reply at all (fold R3,
-  2026-10-26; open item recorded). After a C3 frame the adapter does not
-  parse a reply: it performs a bounded quiet-tolerant drain (at most 8
-  bytes, no exact byte count, budget = the transport's own receive
-  timeout) and records only `logicport.c3_drain` byte-count evidence.
-  The drain never advances the adapter's counter view — if the device
-  does ACK C3 frames with a counter advance, the next parsed reply will
-  register a counter gap. That gap evidence is how the true C3 reply
-  shape will surface on hardware: honest by design, disclosed here and
-  in the drain's code comment.
+- The C3 reply is exactly 3 bytes, `C3 00 <counter>`, proven 2026-10-28
+  (the wire-framing list above). What the adapter does today: the write
+  paths select a page through `_select_segment`, which receives the three
+  bytes, parses them with `parse_c3_ack`, records `logicport.c3_ack`
+  evidence and advances the counter. Only the class abort still drains
+  (`_c3_drain`: at most 8 bytes, no exact byte count, budget = the
+  transport's own receive timeout) and records only `logicport.c3_drain`
+  byte-count evidence. A drained ACK does not advance the adapter's
+  counter view while the device does advance its counter on a C3, so the
+  next parsed reply after an abort raises a phantom gap. (Corrected
+  2026-12-01, issue #562 item 1: this bullet said the C3 reply shape was
+  UNPROVEN and that the adapter drained after every C3.)
 - The probe also fixed the init-order dependency: a bare device
   (unconfigured FPGA) answers a C2 read with zero bytes (three runs,
   deterministic); after the FPGA load a reply arrives in about 4 ms.
@@ -123,8 +124,11 @@ C2 read answers `count + 4` bytes, `C2 00 <counter> <aux>` plus the
 payload, and the byte read where a "status byte" was expected advances
 with every command — it is the command counter. No capture-complete,
 immediate-trigger or pre-fill semantics are proven; the adapter treats
-the capture gate as ungated (`complete: None`) until a proven gate
-source lands, and a fetch dataset now carries
+the capture gate as ungated until a proven gate source lands — it records
+`logicport.capture_gate` evidence with `source: None` and derives no
+completion from the status read (corrected 2026-12-01, issue #562 item 1:
+this said `complete: None`, a field the status receipt does not carry) —
+and a fetch dataset now carries
 `context.completion_proven: false` so the dataset itself admits it
 (fold R6, 2026-10-26: the gate hook's source is `None`; the field rides
 the dataset's free-form context block because the OTDP dataset schema
@@ -203,8 +207,12 @@ adapter therefore keeps the single-image load and defaults `slot` to 7.
 Two measured facts from the bench (record addendum 76). **The serial rate
 dominates configuration, and the arithmetic is unforgiving.** At 460800 baud,
 8N1 costs ten bit times per byte, so the line carries 46,080 B/s and a
-1,057,840-byte slot takes 22.96 s. The port needs a 4 ms latency timer. This
-plugin drives configuration at `INIT_BAUD` and has no faster path.
+1,057,840-byte slot takes 22.96 s. The port needs a 4 ms latency timer. The
+adapter configures at `LOAD_BAUD` (3 Mbaud): `configure_fpga` raises the
+line before the load pass, and the resync flush after a DONE pass puts
+`INIT_BAUD` back for the command dialect. (Corrected 2026-12-01, issue #562
+item 1: this sentence said the plugin drove configuration at `INIT_BAUD`
+and had no faster path.)
 
 A correction belongs here. An earlier revision of this section said 3 Mbaud
 moves the image at ~760 kB/s in ~1.4 s. That is impossible: 3 Mbaud at 8N1 is
@@ -367,30 +375,38 @@ mock, with the mux-write side effect declared through
 
 ## Open items (loud refusals, not guesses)
 
-- Trigger-mask destination registers (record section 5a: two `usbWrite40`
-  masks; the four-level sequencer beyond the masks is not decoded).
+- The four-level sequencer beyond the masks (record section 5a) is not
+  decoded. The mask destinations are no longer an open item (corrected
+  2026-12-01, issue #562 item 1): `protocol.py` assigns them as
+  `REGISTER_TRIGGER_MASK_A`/`_B`, segment `0x0100` offsets `0x0003` and
+  `0x0008` from the bench's configure chain, and `set_trigger` is served.
 - C1 rate-command payload byte (record section 5 step 13 routes the rate
   command through `usbWriteByte`; the byte value is not decoded) and the
   Hz-to-rate-value conversion.
 - Wire encoding of the trigger word, write pointer and housekeeping pages
-  (low-16 collides with other documented pages).
+  (the low-16 collision named here is resolved by the `C3` page select;
+  see the corrected page-bits item below).
 - Acquisition arm/re-arm writes (record section 5a: StartAcquisition is
   not decoded) and the sample-mode byte's destination.
 - The second ping-pong page's address uses an assumed `0x400` stride.
-- The page bits of the register-address decomposition: the record's
-  page-qualified addresses encode low-16 here, and several families
-  collide on the low word (status and counter select both reduce to
-  0x0000; sequencer segments share every offset word) — `wire_address`
-  in `protocol.py` is the single place to fix when a live probe pins the
-  decomposition. The 2026-10-26 read-only probes could not discriminate
-  it (identical zero-data replies at every probed address); the
-  discriminating experiment is a register write followed by a read-back,
-  an owner-watched step that has not been taken.
+- (Corrected 2026-12-01, issue #562 item 1: no longer open.) The page
+  bits of the register-address decomposition. A `C3` frame carrying
+  `addr >> 16` selects the page and the C1/C2 word carries the low 16
+  bits, so the families that share a low word (status `0x100000` and
+  counter select `0x40000000` both reduce to `0x0000`; sequencer segments
+  share every offset word) are told apart one frame earlier. The
+  discriminating experiment, a register write followed by a read-back, was
+  taken on 2026-10-28 and 2026-10-29: four pages were exercised live and
+  every `C3` acked in grammar. `segment_of` and `wire_address` in
+  `protocol.py` are the two halves of that encoding.
 
 Each open item is a named constant in `protocol.py`
-(`REGISTER_TRIGGER_MASK_A/B`, `RATE_COMMAND_PAYLOAD`) or a documented
-formula gap; the adapter refuses the matching operation with
-`UNSUPPORTED` while the slot is unset. (Corrected 2026-10-26, issue
+(`RATE_COMMAND_PAYLOAD`; corrected 2026-12-01, issue #562 item 1: this
+list also named `REGISTER_TRIGGER_MASK_A/B`, which are assigned) or a
+documented formula gap; the adapter refuses the matching operation with
+`UNSUPPORTED` while the slot is unset, except that it sends no rate
+command at all while the payload is open (`configure_fpga` reports
+`rate_command_resent: false`). (Corrected 2026-10-26, issue
 #562: `REGISTER_THRESHOLD_DAC` is no longer an open item — the decode
 lane closed it at `0x100008` by static analysis and `write threshold_v`
 is served. That destination has never been verified on hardware: no

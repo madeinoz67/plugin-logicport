@@ -100,10 +100,10 @@ def test_wire_address_proven_and_families():
     # Proven: status 0x100000 -> wire 0x0000 (live probe).
     assert proto.wire_address(proto.REG_STATUS) == 0x0000
     assert proto.wire_address(proto.REG_TRIGGER_POSITION) == 0x000A
-    # All documented families encode low-16 (flagged assumption: the page
-    # bits of the decomposition are not hardware-proven and several
-    # families collide on the low word — protocol.py's wire_address is
-    # the single place to fix when a live probe pins them).
+    # All documented families encode low-16. The page rides the C3 select
+    # (segment_of: addr >> 16, hardware-proven 2026-10-28/29 on four
+    # pages), so families that share this low word are told apart one frame
+    # earlier — see test_low_word_collision_is_resolved_by_the_segment.
     assert proto.wire_address(proto.REG_FREQ_SELECT) == 0x0000
     assert proto.wire_address(0x1000000) == 0x0000
 
@@ -518,8 +518,8 @@ def test_sequencer_write_plan():
 
 
 def test_wire_address_families_low16():
-    # The record's register addresses encode low-16 (flagged assumption
-    # for the page bits — the doc addresses are authoritative).
+    # The record's register addresses encode low-16 (the doc addresses are
+    # authoritative); segment_of carries each one's page in the C3 select.
     assert proto.wire_address(0x40000000) == 0x0000
     assert proto.wire_address(0x40000001) == 0x0001
     assert proto.wire_address(0x40000005) == 0x0005
@@ -527,6 +527,107 @@ def test_wire_address_families_low16():
     assert proto.wire_address(0x100006) == 0x0006
     assert proto.wire_address(0x200012) == 0x0012
     assert proto.wire_address(0x600012) == 0x0012
+
+
+# --- The C3 page-select model (benchweave#562 item 1): a register is named
+# --- by a C3 frame carrying addr >> 16, then the C1/C2 frame's low word. ---
+#
+# The code ran this model while its own comments still described the
+# addenda-5/6 "no address on the wire" reading; the correction was lost
+# once (commit f85452d). These pins hold the model the code runs.
+
+
+def test_segment_of_is_the_c3_page_select():
+    """``segment_of`` is ``addr >> 16``: the page the C3 frame selects.
+
+    Hand-derived from the record's register map (§C: "a register is
+    selected by a C3 frame carrying addr >> 16") and Session findings
+    addendum 26. Among the pages below are the four the 2026-10-28 session
+    exercised live (issue #562; record, Section 5d addendum of that
+    evening): 0x0010, 0x4000, 0x0200 and 0x2000.
+    """
+    assert proto.segment_of(proto.REG_STATUS) == 0x0010  # 0x100000
+    assert proto.segment_of(proto.REG_TRIGGER_POSITION) == 0x0010  # 0x10000A
+    assert proto.segment_of(proto.REGISTER_TRIGGER_MASK_A) == 0x0100  # 0x01000003
+    assert proto.segment_of(proto.ENGINE_ENABLE_REGISTER) == 0x0100  # 0x01000000
+    assert proto.segment_of(proto.REG_FREQ_SELECT) == 0x4000  # 0x40000000
+    assert proto.segment_of(proto.PLANE_D0_D7) == 0x0200  # 0x02000101
+    assert proto.segment_of(proto.REG_CLOCK_A) == 0x2000  # 0x20000000
+    with pytest.raises(ValueError, match="16-bit select field"):
+        proto.segment_of(1 << 32)
+    with pytest.raises(ValueError, match="nonnegative int"):
+        proto.segment_of(-1)
+    with pytest.raises(ValueError):
+        proto.segment_of(True)  # type: ignore[arg-type]
+
+
+def test_low_word_collision_is_resolved_by_the_segment():
+    """Families that share a low word differ in the page the C3 selects,
+    which is why ``wire_address`` masks instead of refusing."""
+    status, counter = proto.REG_STATUS, proto.REG_FREQ_SELECT
+    assert proto.wire_address(status) == proto.wire_address(counter) == 0x0000
+    assert (proto.segment_of(status), proto.segment_of(counter)) == (0x0010, 0x4000)
+    # Sequencer segments 0 and 1 share every offset word.
+    segment_0, segment_1 = proto.SEQUENCER_SEGMENT_BASES
+    assert proto.wire_address(segment_0 + 0x18) == proto.wire_address(segment_1 + 0x18) == 0x0018
+    assert proto.segment_of(segment_0) == 0x0020
+    assert proto.segment_of(segment_1) == 0x0040
+    # The three addresses the old comment said were refused all encode.
+    colliding = (0x1000000, 0x2000000, 0x40000000)
+    assert [proto.wire_address(register) for register in colliding] == [0, 0, 0]
+
+
+def test_c3_page_select_frames_match_the_record_table():
+    """``frame_c3(segment_of(register))`` is the five-byte select the record
+    tabulates (Session findings addendum 26), hand-expanded little-endian:
+    ``C3 seg_lo seg_hi 00 00``."""
+    table = {
+        proto.REG_STATUS: "C3 10 00 00 00",  # the status read, page 0x0010
+        proto.REGISTER_TRIGGER_MASK_A: "C3 00 01 00 00",  # mask A, page 0x0100
+        proto.REG_FREQ_SELECT: "C3 00 40 00 00",  # the counter bank
+        proto.PLANE_D0_D7: "C3 00 02 00 00",  # the sample page
+        proto.REG_CLOCK_A: "C3 00 20 00 00",  # the clock bank
+    }
+    for register, wire in table.items():
+        assert proto.frame_c3(proto.segment_of(register)) == bytes.fromhex(wire), hex(register)
+
+
+def test_parse_c3_ack_accepts_the_observed_acks():
+    """The three-byte C3 ACK, hand-recorded on the device.
+
+    Issue #562 (2026-10-28): two consecutive frames answered ``C3 00 09``
+    then ``C3 00 0A``, the command counter advancing across them. The
+    record (Bench addendum 5 to addendum 10): ``C3 00 01``, ``C3 00 32``,
+    ``C3 00 5B`` across one run.
+    """
+    assert proto.parse_c3_ack(bytes.fromhex("C3 00 09")) == ReplyFrame(0xC3, 0x09, 0, b"")
+    assert proto.parse_c3_ack(bytes.fromhex("C3 00 0A")) == ReplyFrame(0xC3, 0x0A, 0, b"")
+    assert proto.parse_c3_ack(bytes.fromhex("C3 00 01")).counter == 0x01
+    assert proto.parse_c3_ack(bytes.fromhex("C3 00 32")).counter == 0x32
+    assert proto.parse_c3_ack(bytes.fromhex("C3 00 5B")).counter == 0x5B
+
+
+@pytest.mark.parametrize(
+    "wire",
+    [
+        "C1 00 09",  # a write ACK left in the pipe
+        "C2 00 09",  # a read reply left in the pipe
+        "C3 01 09",  # second byte not 00
+        "C3 00",  # short
+        "C3 00 09 00",  # long
+        "",  # a quiet line
+    ],
+)
+def test_parse_c3_ack_refuses_every_other_shape(wire):
+    """A mis-read reply must not pass as an ACK: another command's echo, a
+    non-zero second byte, or any length but three."""
+    with pytest.raises(ValueError):
+        proto.parse_c3_ack(bytes.fromhex(wire))
+
+
+def test_parse_c3_ack_refuses_non_bytes():
+    with pytest.raises(ValueError):
+        proto.parse_c3_ack("C3 00 09")  # type: ignore[arg-type]
 
 
 # --- Fold-in round 3 (RED first): the reply grammar (hardware-proven
@@ -619,15 +720,21 @@ def test_forbidden_wake_byte_is_named():
     assert proto.FORBIDDEN_WAKE_ADDRESS == 0x00100000
 
 
-def test_configuration_rate_is_pinned_to_the_command_baud():
-    """The configuration stream rides INIT_BAUD; there is no faster path.
+def test_command_baud_default_and_the_load_arithmetic():
+    """The default baud op carries the command rate, and the load arithmetic
+    holds.
 
-    An earlier revision carried a `CONFIG_BAUD = 3000000` constant that no
-    code path transmitted, asserted by a test that only proved the constant
-    equalled itself. The arithmetic is what matters and it lives here now:
-    8N1 costs ten bit times per byte, so 460800 carries 46,080 B/s and a
-    1,057,840-byte slot needs 22.96 s. A 3 Mbaud line would still need
-    3.53 s, which is why the records' old "~1.4 s" claim was impossible.
+    The adapter configures at ``LOAD_BAUD``: ``_action_configure_fpga``
+    raises the line before the load pass (the configure_fpga tests script
+    that exchange), and the resync flush restores ``INIT_BAUD`` through the
+    default asserted here. An earlier revision carried a `CONFIG_BAUD =
+    3000000` constant that no code path transmitted, asserted by a test that
+    only proved the constant equalled itself, under a name and docstring
+    saying the load rode INIT_BAUD with no faster path. The arithmetic is
+    what matters and it lives here now: 8N1 costs ten bit times per byte, so
+    460800 carries 46,080 B/s and a 1,057,840-byte slot needs 22.96 s. A 3
+    Mbaud line would still need 3.53 s, which is why the records' old
+    "~1.4 s" claim was impossible.
     """
     assert proto.ftdi_set_baud() == {
         "kind": "ftdi_control", "op": "set_baud", "baud": proto.INIT_BAUD,
