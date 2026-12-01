@@ -720,15 +720,21 @@ def test_forbidden_wake_byte_is_named():
     assert proto.FORBIDDEN_WAKE_ADDRESS == 0x00100000
 
 
-def test_configuration_rate_is_pinned_to_the_command_baud():
-    """The configuration stream rides INIT_BAUD; there is no faster path.
+def test_command_baud_default_and_the_load_arithmetic():
+    """The default baud op carries the command rate, and the load arithmetic
+    holds.
 
-    An earlier revision carried a `CONFIG_BAUD = 3000000` constant that no
-    code path transmitted, asserted by a test that only proved the constant
-    equalled itself. The arithmetic is what matters and it lives here now:
-    8N1 costs ten bit times per byte, so 460800 carries 46,080 B/s and a
-    1,057,840-byte slot needs 22.96 s. A 3 Mbaud line would still need
-    3.53 s, which is why the records' old "~1.4 s" claim was impossible.
+    The adapter configures at ``LOAD_BAUD``: ``_action_configure_fpga``
+    raises the line before the load pass (the configure_fpga tests script
+    that exchange), and the resync flush restores ``INIT_BAUD`` through the
+    default asserted here. An earlier revision carried a `CONFIG_BAUD =
+    3000000` constant that no code path transmitted, asserted by a test that
+    only proved the constant equalled itself, under a name and docstring
+    saying the load rode INIT_BAUD with no faster path. The arithmetic is
+    what matters and it lives here now: 8N1 costs ten bit times per byte, so
+    460800 carries 46,080 B/s and a 1,057,840-byte slot needs 22.96 s. A 3
+    Mbaud line would still need 3.53 s, which is why the records' old
+    "~1.4 s" claim was impossible.
     """
     assert proto.ftdi_set_baud() == {
         "kind": "ftdi_control", "op": "set_baud", "baud": proto.INIT_BAUD,

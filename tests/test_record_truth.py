@@ -12,6 +12,7 @@ No hardware is contacted. Nothing here is device evidence.
 """
 
 import inspect
+from importlib.resources import files
 from pathlib import Path
 
 from logicport_plugin import adapter as adapter_module
@@ -107,3 +108,25 @@ def test_the_history_citation_names_headings_this_record_carries():
     ):
         assert f"## {heading}" in record, heading
         assert heading in doc, heading
+
+
+def _package_text(name: str) -> str:
+    return files("logicport_plugin").joinpath(name).read_text()
+
+
+def test_load_rate_prose_matches_the_adapter():
+    """protocol.py said the plugin configures at INIT_BAUD and "never raises
+    the rate"; protocol.md said it "has no faster path". The adapter raises
+    the line to LOAD_BAUD before the load pass, and the resync flush after a
+    DONE pass puts INIT_BAUD back for the command dialect."""
+    block = _comment(
+        _block(inspect.getsource(proto), "#: Bitstream configuration is the one phase", "ENGINE_ENABLE_BYTE = ")
+    )
+    assert "never raises the rate" not in block
+    assert "LOAD_BAUD" in block
+    summary = _flat(_package_text("protocol.md"))
+    assert "drives configuration at `INIT_BAUD` and has no faster path" not in summary
+    # Held to the code.
+    adapter_source = inspect.getsource(adapter_module)
+    assert "ftdi_set_baud(proto.LOAD_BAUD)" in adapter_source
+    assert proto.ftdi_set_baud() == {"kind": "ftdi_control", "op": "set_baud", "baud": proto.INIT_BAUD}

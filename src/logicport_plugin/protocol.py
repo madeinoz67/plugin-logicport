@@ -71,10 +71,11 @@ LOAD_BAUD = 3_000_000
 #: and the arithmetic is unforgiving. At 460800 baud, 8N1 costs ten bit times
 #: per byte, so the line carries 46,080 B/s and a 1,057,840-byte slot takes
 #: 22.96 s. A 3 Mbaud line carries 300,000 B/s and would take 3.53 s. Those
-#: are floors, not estimates. This plugin drives the configuration at
-#: :data:`INIT_BAUD` and never raises the rate: a faster path is unimplemented,
-#: and an earlier note in these records claimed ~1.4 s at 3 Mbaud, which the
-#: arithmetic does not allow (it implies about 6 Mbaud).
+#: are floors, not estimates. The adapter configures at :data:`LOAD_BAUD`:
+#: ``_action_configure_fpga`` raises the line to it before the load pass, and
+#: the resync flush after a DONE pass puts :data:`INIT_BAUD` back for the
+#: command dialect. An earlier note in these records claimed ~1.4 s at 3
+#: Mbaud, which the arithmetic does not allow (it implies about 6 Mbaud).
 
 #: TWO registers, one byte value - keep them straight (reconciled against
 #: the record's Part I line "the 0x61 byte ... is the clock register write

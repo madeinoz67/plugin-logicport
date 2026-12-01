@@ -203,8 +203,12 @@ adapter therefore keeps the single-image load and defaults `slot` to 7.
 Two measured facts from the bench (record addendum 76). **The serial rate
 dominates configuration, and the arithmetic is unforgiving.** At 460800 baud,
 8N1 costs ten bit times per byte, so the line carries 46,080 B/s and a
-1,057,840-byte slot takes 22.96 s. The port needs a 4 ms latency timer. This
-plugin drives configuration at `INIT_BAUD` and has no faster path.
+1,057,840-byte slot takes 22.96 s. The port needs a 4 ms latency timer. The
+adapter configures at `LOAD_BAUD` (3 Mbaud): `configure_fpga` raises the
+line before the load pass, and the resync flush after a DONE pass puts
+`INIT_BAUD` back for the command dialect. (Corrected 2026-12-01, issue #562
+item 1: this sentence said the plugin drove configuration at `INIT_BAUD`
+and had no faster path.)
 
 A correction belongs here. An earlier revision of this section said 3 Mbaud
 moves the image at ~760 kB/s in ~1.4 s. That is impossible: 3 Mbaud at 8N1 is
