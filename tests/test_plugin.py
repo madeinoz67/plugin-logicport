@@ -461,6 +461,28 @@ def test_c3_ack_is_parsed_and_advances_the_counter():
     asyncio.run(run())
 
 
+def test_a_page_select_never_leaves_without_its_priming_write():
+    """A C3 select goes out only together with the write that primes its page.
+
+    Record addendum 32, rule 1: ``C3`` followed straight by a read "is
+    exactly the shape both device deaths followed". ``_select_segment``
+    refuses a select that has no priming write, and nothing is transmitted.
+    No test covered that refusal: disabling it left the whole suite green.
+    """
+    async def run():
+        host = MockHost([])  # nothing scripted: any transfer faults
+        plugin = create_plugin()
+        context = MockContext("op-1", deadline_monotonic=20.0)
+        await plugin.open(_descriptor(), host, context)
+        await context.mark_dispatch_started()
+        with pytest.raises(adapter._UnprimedSegment, match="no write to prime"):
+            await plugin._select_segment(context, 0x0010)
+        assert host.transfers == []
+        assert plugin._segment is None  # the adapter's cache view is unchanged
+        await plugin.close(context)
+    asyncio.run(run())
+
+
 def test_invoke_set_trigger_sends_the_proven_chain():
     """The masks are decoded (full_load.c: seg 0x0100, offsets 0x0003/0x0008)
     and the writes go through the selecting priming write — select, mask A,
