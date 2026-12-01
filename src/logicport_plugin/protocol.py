@@ -421,8 +421,12 @@ def parse_read_dword(data: bytes) -> int:
 # every command — it is the command counter (see the reply grammar
 # below). No capture-complete, immediate-trigger or pre-fill semantics
 # are proven. The aux header byte is parsed and recorded; its meaning is
-# unproven. `Adapter._read_status` consumes the proven reply frame and
-# reports `complete: None` until a gate source is pinned.
+# unproven. `Plugin._read_status` consumes the proven reply frame and
+# answers the standard read receipt — its ``value`` is the reply's counter
+# byte (fold R2) — and derives no completion from it. The two drain paths
+# record the ungated state instead: ``logicport.capture_gate`` evidence
+# with ``source: None``, and ``context.completion_proven: false`` on the
+# fetch dataset, until a gate source is pinned.
 
 
 # --- Threshold DAC (Protocol §5a) ------------------------------------------

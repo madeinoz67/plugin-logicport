@@ -123,8 +123,11 @@ C2 read answers `count + 4` bytes, `C2 00 <counter> <aux>` plus the
 payload, and the byte read where a "status byte" was expected advances
 with every command — it is the command counter. No capture-complete,
 immediate-trigger or pre-fill semantics are proven; the adapter treats
-the capture gate as ungated (`complete: None`) until a proven gate
-source lands, and a fetch dataset now carries
+the capture gate as ungated until a proven gate source lands — it records
+`logicport.capture_gate` evidence with `source: None` and derives no
+completion from the status read (corrected 2026-12-01, issue #562 item 1:
+this said `complete: None`, a field the status receipt does not carry) —
+and a fetch dataset now carries
 `context.completion_proven: false` so the dataset itself admits it
 (fold R6, 2026-10-26: the gate hook's source is `None`; the field rides
 the dataset's free-form context block because the OTDP dataset schema

@@ -155,3 +155,23 @@ def test_register_slot_prose_matches_the_assigned_slots():
     summary = _flat(_package_text("protocol.md"))
     assert "- Trigger-mask destination registers" not in summary
     assert "(`REGISTER_TRIGGER_MASK_A/B`, `RATE_COMMAND_PAYLOAD`)" not in summary
+
+
+def test_status_prose_names_the_receipt_the_code_returns():
+    """protocol.py's status section said `Adapter._read_status` "reports
+    `complete: None`", and protocol.md said the gate is ungated
+    "(`complete: None`)". The class is Plugin, and its status read answers
+    the standard receipt, which carries no completion field. The ungated
+    state is recorded as capture_gate evidence and on the fetch dataset."""
+    source = inspect.getsource(proto)
+    assert "Adapter._read_status" not in source
+    assert "reports `complete: None`" not in source
+    assert "Plugin._read_status" in source
+    summary = _flat(_package_text("protocol.md"))
+    assert "ungated (`complete: None`)" not in summary
+    # Held to the code.
+    assert hasattr(adapter_module.Plugin, "_read_status")
+    assert not hasattr(adapter_module, "Adapter")
+    adapter_source = inspect.getsource(adapter_module)
+    assert '"kind": proto.EVIDENCE_CAPTURE_GATE, "source": None' in adapter_source
+    assert '"completion_proven": False' in adapter_source
