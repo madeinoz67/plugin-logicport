@@ -226,3 +226,16 @@ def test_summary_no_longer_lists_the_page_bits_as_open():
     # Held to the code: the two halves the summary names.
     assert proto.segment_of(proto.REG_STATUS) == 0x0010
     assert proto.wire_address(proto.REG_STATUS) == 0x0000
+
+
+def test_the_addenda_copy_is_marked_superseded_and_kept_verbatim():
+    """docs/ree/wire-decode-2026-10-28.md is the addenda-5/6 text that
+    wire_plan.py implements. Its addressing claim is refuted. The copy is
+    history: it must say so above the text, and the copied text stays."""
+    flat = _flat((ROOT / "docs" / "ree" / "wire-decode-2026-10-28.md").read_text())
+    head = flat[: flat.index("Session findings addendum 5")]
+    assert "SUPERSEDED IN PART" in head
+    assert "addr >> 16" in head
+    # The copied record text is not edited.
+    assert "There is no page, no register offset, and no per-cell address" in flat
+    assert "It is not a page select." in flat
