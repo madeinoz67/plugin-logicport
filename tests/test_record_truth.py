@@ -270,3 +270,87 @@ def test_the_c3_reply_is_recorded_as_proven_and_parsed():
     assert callers == ["_class_abort"]
     for caller in callers:
         assert caller in drain_doc
+
+
+# --- The ADR item 3 pin index -------------------------------------------------
+#
+# benchweave#562's accepted execution ADR, item 3, names the truths the truth
+# fix must verify. Each is pinned by a named test. The index says which, so a
+# pin cannot be deleted or renamed without the clause it guards failing here.
+# A pin whose behaviour already passed at base is proven by mutation: the
+# mutant that failed each marked pin is named beside it.
+
+ADR_ITEM_3_PINS = {
+    "counter side effects": {
+        "tests/test_descriptor_truth.py": (
+            "test_counter_reads_declare_state_change",  # RED: frequency_d read_policy under-classified
+            "test_read_verb_equals_derived_maximum",  # RED: read verb set to none
+            "test_read_verb_escalation_refuses_underclassification",
+            "test_read_counter_action_is_served_and_declared",
+        ),
+        "tests/test_plugin.py": ("test_invoke_read_counter_channel",),  # RED: no select write
+    },
+    "serialisation": {
+        "tests/test_plugin.py": (
+            "test_counter_reads_are_serialized",  # RED: _read_frequency lock removed
+            "test_read_counter_action_does_not_interleave_with_a_counter_read",  # RED: action lock removed
+        ),
+    },
+    "all four advertised counter parameters": {
+        "tests/test_descriptor_truth.py": (
+            "test_measure_channels_match_served_counter_slots",  # RED: frequency_d out of the slot map
+            "test_declared_read_parameters_are_served",  # RED: frequency_d out of the descriptor
+        ),
+        "tests/test_plugin.py": ("test_read_frequency_slot",),  # RED: frequency_d selects slot 2
+        "tests/test_vectors.py": ("test_three_cycle_replay_never_wedges_the_counter",),
+    },
+    "explicit unsupported configure and arm": {
+        "tests/test_plugin.py": (
+            "test_class_configure_refuses_open_destinations",  # RED: configure fabricates ok
+            "test_class_arm_refuses_without_a_proven_state",  # RED: arm emits state unknown
+            "test_arm_state_unknown_violates_the_vendored_output_schema",
+        ),
+    },
+    "checked FPGA completion and send counts": {
+        "tests/test_plugin.py": (
+            "test_configure_fpga_done_pin_never_asserts_refuses",  # RED: a DONE-less pass counts
+            "test_configure_fpga_retries_when_done_never_asserts",
+            "test_configure_fpga_pass_fails_when_init_never_asserts",  # RED: INIT check removed
+            "test_configure_fpga_fails_a_short_bitstream_send",  # RED: short send ignored
+            "test_configure_fpga_short_write_propagates",
+            "test_invoke_resync_fails_when_flush_short",  # RED: short flush ignored
+        ),
+    },
+    "no proven capture-complete gate": {
+        "tests/test_plugin.py": (
+            "test_read_samples_records_the_capture_gate_hook_once",  # RED: a gate source claimed
+            "test_class_fetch_records_the_capture_gate_hook_once",  # RED: a gate source claimed
+            "test_class_fetch_builds_a_conforming_dataset",  # RED: completion_proven true
+        ),
+        "tests/test_protocol.py": ("test_aux_semantics_slot_open",),  # RED: aux byte interpreted
+    },
+    "the C3 page-select model the prose describes": {
+        "tests/test_protocol.py": (
+            "test_segment_of_is_the_c3_page_select",  # RED: segment_of returns the low word
+            "test_c3_page_select_frames_match_the_record_table",
+            "test_parse_c3_ack_accepts_the_observed_acks",
+            "test_parse_c3_ack_refuses_every_other_shape",  # RED: an ACK check removed
+        ),
+        "tests/test_plugin.py": (
+            "test_c3_ack_is_parsed_and_advances_the_counter",  # RED: the ACK is drained
+            "test_a_page_select_never_leaves_without_its_priming_write",  # RED: refusal disabled
+            "test_a_page_select_is_sent_on_page_change_only",  # RED: cache ignored
+        ),
+    },
+}
+
+
+def test_adr_item_3_pins_resolve():
+    """Every pin the index names exists in its module. A pin deleted or
+    renamed fails here with the clause it guards."""
+    assert len(ADR_ITEM_3_PINS) == 7
+    for clause, modules in ADR_ITEM_3_PINS.items():
+        for relative, names in modules.items():
+            source = (ROOT / relative).read_text()
+            for name in names:
+                assert f"def {name}(" in source, f"{clause}: {relative} lost pin {name}"
