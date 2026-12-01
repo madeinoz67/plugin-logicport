@@ -876,6 +876,56 @@ def test_configure_fpga_done_asserted_still_ok(tmp_path, monkeypatch):
     asyncio.run(run())
 
 
+def test_configure_fpga_pass_fails_when_init_never_asserts(tmp_path, monkeypatch):
+    """An FPGA pass whose INIT pin never asserts is a failed pass.
+
+    Section 5 step 8 gates the bitstream on INIT. The pass must stop at the
+    INIT poll: no bitstream chunk goes out and the DONE poll is never
+    reached. With the attempt budget spent the action reports
+    TRANSPORT_ERROR with an uncertain outcome (the prologue was already
+    transmitted). It must never report ``init_asserted: true`` for a pass
+    that streamed without INIT.
+    """
+    ccf_path, digest = _synthetic_ccf(tmp_path)  # slot 7: 8208 bytes, one chunk
+    monkeypatch.setattr(proto, "CCF_SHA256", digest)
+
+    async def run():
+        host = _AdvancingPinsHost(
+            _unconfigure_prologue()
+            + [
+                _exchange(proto.ftdi_purge("rx"), {}),
+                _exchange(proto.ftdi_set_bitmode(proto.BITMODE_RESET, proto.BITMODE_RESET), {}),
+                _exchange(proto.ftdi_set_bitmode(proto.BITBANG_MASK_FPGA, proto.BITMODE_BITBANG), {}),
+                _exchange(proto.stream_send(bytes([proto.FPGA_PULSE_START])), {}),
+                _exchange(proto.ftdi_read_pins(), {"data": b"\x00"}),  # DONE cleared
+                _exchange(proto.stream_send(bytes([proto.FPGA_BITSTREAM_START])), {}),
+                _exchange(proto.ftdi_read_pins(), {"data": b"\x00"}),  # INIT stays low
+            ]
+        )
+        plugin = create_plugin()
+        context = MockContext("op-1", deadline_monotonic=300.0)
+        await plugin.open(_descriptor(), host, context)
+        request = _request(
+            "invoke",
+            {"action_id": "configure_fpga", "input": {"ccf_path": ccf_path, "attempts": 1}},
+        )
+        try:
+            result = await plugin.execute(request, context)
+        except AssertionError as exc:
+            # ConformanceError: the mock refused a transfer the script does
+            # not carry, which here means the pass went past the INIT poll.
+            pytest.fail(f"the pass went past the INIT poll: {exc}")
+        validate_result(result, request)
+        assert result["status"] == "unknown"
+        assert result["error"]["code"] == "TRANSPORT_ERROR"
+        assert host.pending == 0  # nothing followed the INIT poll
+        sent = [tx["data"] for tx in host.transfers if tx.get("kind") == "stream_send"]
+        # The prologue pair and the two pulses; no bitstream chunk.
+        assert [len(frame) for frame in sent] == [5, 6, 1, 1]
+        await plugin.close(context)
+    asyncio.run(run())
+
+
 def test_configure_fpga_short_write_propagates(tmp_path, monkeypatch):
     """A transport short-write is a propagated failure, never a swallow
     (#562 wire-truth Task 7). The serial transport owns the invariant —
