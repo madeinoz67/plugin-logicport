@@ -12,10 +12,14 @@ No hardware is contacted. Nothing here is device evidence.
 """
 
 import inspect
+from pathlib import Path
 
 from logicport_plugin import adapter as adapter_module
 from logicport_plugin import protocol as proto
 from logicport_plugin import wire_plan
+
+ROOT = Path(__file__).resolve().parents[1]
+RECORD = ROOT / "docs" / "LogicPort-Protocol.md"
 
 
 def _flat(text: str) -> str:
@@ -74,3 +78,32 @@ def test_wire_plan_is_marked_superseded():
     assert "SUPERSEDED BY HARDWARE" in doc
     assert "addr >> 16" in doc
     assert "wire_plan" not in inspect.getsource(adapter_module)
+
+
+def test_wire_plan_marker_does_not_vouch_for_the_status_decode():
+    """The carried marker listed "the status decode" among what addenda 5/6
+    got right. This package retracts the status-bit decode (#562, 2026-10-26):
+    the byte the probes read where a status byte was expected was the
+    command counter, and no capture-complete or phase semantics are proven
+    on the adapter's path."""
+    doc = _flat(wire_plan.__doc__)
+    assert "send order, the status decode" not in doc
+    assert "retract" in doc
+    # Held to the code: nothing outside this module's own tests calls it.
+    assert "decode_status" not in inspect.getsource(adapter_module)
+    assert "decode_status" not in inspect.getsource(proto)
+
+
+def test_the_history_citation_names_headings_this_record_carries():
+    """The carried history cited "record addenda 83/84". This repository's
+    record copy carries no addendum above 76, so the citation named nothing
+    a reader can open."""
+    record = RECORD.read_text()
+    doc = _flat(proto.wire_address.__doc__)
+    assert "addenda 83/84" not in doc
+    for heading in (
+        "Section 5d addendum, 2026-10-28 evening: the arming chain is hardware-validated",
+        "Session findings addendum 26, 2026-10-29",
+    ):
+        assert f"## {heading}" in record, heading
+        assert heading in doc, heading

@@ -8,8 +8,15 @@ page select is a C3 frame carrying ``addr >> 16``, with the low 16 bits
 in the C1/C2 address word (``protocol.wire_address`` /
 ``protocol.segment_of``). Four pages were exercised live and every C3
 acked in grammar. The addenda model survives here as a description of the
-frame grammar it did get right — drains, timeouts, send order, the status
-decode, the two read plans, the column decoders — not of addressing.
+frame grammar it did get right — drains, timeouts, send order, the two
+read plans, the column decoders — not of addressing.
+
+The status decode is not on that list. Addendum 6's status-bit table
+(``decode_status`` below, bit 0 capture complete) is the reading this
+package retracts (#562, 2026-10-26): the byte the probes read where a
+status byte was expected was the command counter, and no capture-complete
+or phase semantics are proven on the adapter's path. Nothing outside this
+module's own tests calls ``decode_status``.
 
 Nothing in this module is imported by the adapter's live path; the
 register model the adapter runs is in ``protocol`` and ``adapter``. Treat

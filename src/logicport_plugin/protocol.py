@@ -494,7 +494,10 @@ def wire_address(register: int) -> int:
     RETRACTED, after addenda 5 and 6 argued the wire carries no address at
     all. Both statements are now false against hardware, and
     ``wire_plan``'s addenda-5/6 model is superseded for the same reason
-    (issue #562, record addenda 83/84).
+    (issue #562; the record's "Section 5d addendum, 2026-10-28 evening:
+    the arming chain is hardware-validated", which validated four pages
+    live, and "Session findings addendum 26, 2026-10-29", the segment
+    select).
     """
     if not isinstance(register, int) or isinstance(register, bool) or register < 0:
         raise ValueError("register must be a nonnegative int")
