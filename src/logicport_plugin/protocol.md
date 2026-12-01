@@ -371,8 +371,11 @@ mock, with the mux-write side effect declared through
 
 ## Open items (loud refusals, not guesses)
 
-- Trigger-mask destination registers (record section 5a: two `usbWrite40`
-  masks; the four-level sequencer beyond the masks is not decoded).
+- The four-level sequencer beyond the masks (record section 5a) is not
+  decoded. The mask destinations are no longer an open item (corrected
+  2026-12-01, issue #562 item 1): `protocol.py` assigns them as
+  `REGISTER_TRIGGER_MASK_A`/`_B`, segment `0x0100` offsets `0x0003` and
+  `0x0008` from the bench's configure chain, and `set_trigger` is served.
 - C1 rate-command payload byte (record section 5 step 13 routes the rate
   command through `usbWriteByte`; the byte value is not decoded) and the
   Hz-to-rate-value conversion.
@@ -392,9 +395,12 @@ mock, with the mux-write side effect declared through
   an owner-watched step that has not been taken.
 
 Each open item is a named constant in `protocol.py`
-(`REGISTER_TRIGGER_MASK_A/B`, `RATE_COMMAND_PAYLOAD`) or a documented
-formula gap; the adapter refuses the matching operation with
-`UNSUPPORTED` while the slot is unset. (Corrected 2026-10-26, issue
+(`RATE_COMMAND_PAYLOAD`; corrected 2026-12-01, issue #562 item 1: this
+list also named `REGISTER_TRIGGER_MASK_A/B`, which are assigned) or a
+documented formula gap; the adapter refuses the matching operation with
+`UNSUPPORTED` while the slot is unset, except that it sends no rate
+command at all while the payload is open (`configure_fpga` reports
+`rate_command_resent: false`). (Corrected 2026-10-26, issue
 #562: `REGISTER_THRESHOLD_DAC` is no longer an open item — the decode
 lane closed it at `0x100008` by static analysis and `write threshold_v`
 is served. That destination has never been verified on hardware: no

@@ -6,11 +6,15 @@ pure transform of bytes or numbers — no device I/O, no host services. The
 adapter owns the transports; this module owns the encoding the evidence
 pins.
 
-Open items (undecoded in the source, deliberately ``None`` here so a fix is
-one assignment): the destination registers of the configuration writes
-(threshold DAC word, trigger masks A/B) and the 1-byte payload of the C1
-rate command. The adapter refuses those operations loudly while the slots
-are unset — it never invents a register address.
+Register slots (Protocol §3.1/§5a): each destination is one named constant,
+deliberately ``None`` until a decode pins it, so a fix is one assignment.
+One slot is still unset, the 1-byte payload of the C1 rate command
+(:data:`RATE_COMMAND_PAYLOAD`); the adapter sends no rate command while it
+is. The threshold DAC word (:data:`REGISTER_THRESHOLD_DAC`, by static
+decode) and the trigger masks A/B (:data:`REGISTER_TRIGGER_MASK_A` and
+:data:`REGISTER_TRIGGER_MASK_B`, from the bench's configure chain) are
+assigned, and the adapter serves both writes. The adapter refuses an
+operation whose slot is unset — it never invents a register address.
 """
 
 from __future__ import annotations
@@ -167,10 +171,12 @@ CCF_HEADER_FIELDS = 9
 CCF_SLOT_COUNT = 8
 PAGE_BYTES = 4096
 
-# --- OPEN ITEMS: destination not decoded (Protocol §3.1/§5a) --------------
+# --- Register slots (Protocol §3.1/§5a): one still open -------------------
 #
 # Each slot is the single place to assign once the acquisition-decode pass
-# pins the address. The adapter refuses the matching operation while unset.
+# pins the address, and the adapter refuses the matching operation while it
+# is unset. Only RATE_COMMAND_PAYLOAD is unset today; the three destinations
+# below it are assigned, each with the evidence its comment names.
 
 #: usbWriteWord destination of the threshold DAC code. CLOSED: the
 #: follow-up decode lane pinned the dispatcher's address-slot constant to

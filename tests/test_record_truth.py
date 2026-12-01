@@ -130,3 +130,28 @@ def test_load_rate_prose_matches_the_adapter():
     adapter_source = inspect.getsource(adapter_module)
     assert "ftdi_set_baud(proto.LOAD_BAUD)" in adapter_source
     assert proto.ftdi_set_baud() == {"kind": "ftdi_control", "op": "set_baud", "baud": proto.INIT_BAUD}
+
+
+def _unset_register_slots() -> list[str]:
+    """The register-slot constants the module leaves ``None``, read off it."""
+    return sorted(
+        name
+        for name, value in vars(proto).items()
+        if (name.startswith("REGISTER_") or name == "RATE_COMMAND_PAYLOAD") and value is None
+    )
+
+
+def test_register_slot_prose_matches_the_assigned_slots():
+    """The module docstring listed the threshold DAC word and the trigger
+    masks among the unset destinations and the section header called all of
+    them open items; protocol.md listed the mask destinations as an open
+    item and as open-item constants. In the code only RATE_COMMAND_PAYLOAD
+    is unset."""
+    assert _unset_register_slots() == ["RATE_COMMAND_PAYLOAD"]  # read off the module
+    doc = _flat(proto.__doc__)
+    assert "threshold DAC word, trigger masks A/B) and the 1-byte payload" not in doc
+    assert "RATE_COMMAND_PAYLOAD" in doc
+    assert "OPEN ITEMS: destination not decoded" not in inspect.getsource(proto)
+    summary = _flat(_package_text("protocol.md"))
+    assert "- Trigger-mask destination registers" not in summary
+    assert "(`REGISTER_TRIGGER_MASK_A/B`, `RATE_COMMAND_PAYLOAD`)" not in summary
