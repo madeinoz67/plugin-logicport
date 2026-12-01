@@ -192,3 +192,24 @@ def test_descriptor_summary_names_the_assigned_slots():
     served."""
     assert _unset_register_slots() == ["RATE_COMMAND_PAYLOAD"]  # read off the module
     assert "destination registers are open items" not in _flat(_descriptions()["<summary>"])
+
+
+def test_frequency_descriptions_grade_the_evidence_per_the_record():
+    """The four counter descriptions said "the counter registers were never
+    probed on hardware". Record addendum 76 (2026-10-29) grades that, and a
+    flat "validated" would be a new over-claim: the register path is proven
+    on the bench's clock inputs only, select 0 was anomalous, and selects 1
+    to 31 read zero in a sweep with no signal on them."""
+    descriptions = _descriptions()
+    for slot, select in enumerate("abcd"):
+        description = _flat(descriptions[f"frequency_{select}"])
+        assert "never probed on hardware" not in description, select
+        assert f"Frequency-counter select {slot}" in description
+        assert "proven on the bench's clock inputs only" in description
+        assert "select 33 read 14000 Hz" in description
+        assert "not a reading through this adapter" in description
+    assert "select 0 read 1180 Hz on D0 where the capture measured 500 Hz" in _flat(
+        descriptions["frequency_a"]
+    )
+    for select in "bcd":
+        assert "selects 1 to 31 read zero" in _flat(descriptions[f"frequency_{select}"]), select

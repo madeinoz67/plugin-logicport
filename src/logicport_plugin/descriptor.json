@@ -152,7 +152,7 @@
     },
     {
       "name": "frequency_a",
-      "description": "Frequency-counter channel 0 in Hz (count x 10 from register 0x40000001 after the channel select on 0x40000000; static decode - the counter registers were never probed on hardware). The read switches the counter multiplexer: declared through read_policy.side_effect: state_change, which escalates the read verb (OTDP S20). The escalation is verb-wide - reads of side-effect-free parameters are declared state_change too, a conservative over-classification the schema permits; per-read granularity does not exist.",
+      "description": "Frequency-counter select 0 in Hz (count x 10 from register 0x40000001 after the channel select on 0x40000000). Evidence, graded (record addendum 76, 2026-10-29): the register path is proven on the bench's clock inputs only (select 33 read 14000 Hz on CLK2) - a direct wire observation through the C tools, not a reading through this adapter, whose own path is rehearsed on the mock. This select byte (0) is static decode: on the bench select 0 read 1180 Hz on D0 where the capture measured 500 Hz, so it is not proven to report the data channel's frequency; the channel nomination the counter needs for data channels is not decoded. The read switches the counter multiplexer: declared through read_policy.side_effect: state_change, which escalates the read verb (OTDP S20). The escalation is verb-wide - reads of side-effect-free parameters are declared state_change too, a conservative over-classification the schema permits; per-read granularity does not exist.",
       "type": "int",
       "access": "ro",
       "semantic": "measurement",
@@ -170,7 +170,7 @@
     },
     {
       "name": "frequency_b",
-      "description": "Frequency-counter channel 1 in Hz (count x 10 from register 0x40000001 after the channel select on 0x40000000; static decode - the counter registers were never probed on hardware). The read switches the counter multiplexer: declared through read_policy.side_effect: state_change, which escalates the read verb (OTDP S20). The escalation is verb-wide - reads of side-effect-free parameters are declared state_change too, a conservative over-classification the schema permits; per-read granularity does not exist.",
+      "description": "Frequency-counter select 1 in Hz (count x 10 from register 0x40000001 after the channel select on 0x40000000). Evidence, graded (record addendum 76, 2026-10-29): the register path is proven on the bench's clock inputs only (select 33 read 14000 Hz on CLK2) - a direct wire observation through the C tools, not a reading through this adapter, whose own path is rehearsed on the mock. This select byte (1) is static decode: in the bench sweep selects 1 to 31 read zero, with no signal on those inputs, which decides nothing either way; the channel nomination the counter needs for data channels is not decoded. The read switches the counter multiplexer: declared through read_policy.side_effect: state_change, which escalates the read verb (OTDP S20). The escalation is verb-wide - reads of side-effect-free parameters are declared state_change too, a conservative over-classification the schema permits; per-read granularity does not exist.",
       "type": "int",
       "access": "ro",
       "semantic": "measurement",
@@ -188,7 +188,7 @@
     },
     {
       "name": "frequency_c",
-      "description": "Frequency-counter channel 2 in Hz (count x 10 from register 0x40000001 after the channel select on 0x40000000; static decode - the counter registers were never probed on hardware). The read switches the counter multiplexer: declared through read_policy.side_effect: state_change, which escalates the read verb (OTDP S20). The escalation is verb-wide - reads of side-effect-free parameters are declared state_change too, a conservative over-classification the schema permits; per-read granularity does not exist.",
+      "description": "Frequency-counter select 2 in Hz (count x 10 from register 0x40000001 after the channel select on 0x40000000). Evidence, graded (record addendum 76, 2026-10-29): the register path is proven on the bench's clock inputs only (select 33 read 14000 Hz on CLK2) - a direct wire observation through the C tools, not a reading through this adapter, whose own path is rehearsed on the mock. This select byte (2) is static decode: in the bench sweep selects 1 to 31 read zero, with no signal on those inputs, which decides nothing either way; the channel nomination the counter needs for data channels is not decoded. The read switches the counter multiplexer: declared through read_policy.side_effect: state_change, which escalates the read verb (OTDP S20). The escalation is verb-wide - reads of side-effect-free parameters are declared state_change too, a conservative over-classification the schema permits; per-read granularity does not exist.",
       "type": "int",
       "access": "ro",
       "semantic": "measurement",
@@ -206,7 +206,7 @@
     },
     {
       "name": "frequency_d",
-      "description": "Frequency-counter channel 3 in Hz (count x 10 from register 0x40000001 after the channel select on 0x40000000; static decode - the counter registers were never probed on hardware). The read switches the counter multiplexer: declared through read_policy.side_effect: state_change, which escalates the read verb (OTDP S20). The escalation is verb-wide - reads of side-effect-free parameters are declared state_change too, a conservative over-classification the schema permits; per-read granularity does not exist.",
+      "description": "Frequency-counter select 3 in Hz (count x 10 from register 0x40000001 after the channel select on 0x40000000). Evidence, graded (record addendum 76, 2026-10-29): the register path is proven on the bench's clock inputs only (select 33 read 14000 Hz on CLK2) - a direct wire observation through the C tools, not a reading through this adapter, whose own path is rehearsed on the mock. This select byte (3) is static decode: in the bench sweep selects 1 to 31 read zero, with no signal on those inputs, which decides nothing either way; the channel nomination the counter needs for data channels is not decoded. The read switches the counter multiplexer: declared through read_policy.side_effect: state_change, which escalates the read verb (OTDP S20). The escalation is verb-wide - reads of side-effect-free parameters are declared state_change too, a conservative over-classification the schema permits; per-read granularity does not exist.",
       "type": "int",
       "access": "ro",
       "semantic": "measurement",
