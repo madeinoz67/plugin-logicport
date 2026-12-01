@@ -65,17 +65,18 @@ this block; the adapter implements this block:
   evidence, never interpreted. The `AUX_SEMANTICS` slot in `protocol.py`
   holds the register-slot `None` until a probe observes meaning (fold
   R10).
-- The C3 stop frame's reply shape is UNPROVEN — the 2026-10-26 probe
-  never sent C3, so the probes observed no C3 reply at all (fold R3,
-  2026-10-26; open item recorded). After a C3 frame the adapter does not
-  parse a reply: it performs a bounded quiet-tolerant drain (at most 8
-  bytes, no exact byte count, budget = the transport's own receive
-  timeout) and records only `logicport.c3_drain` byte-count evidence.
-  The drain never advances the adapter's counter view — if the device
-  does ACK C3 frames with a counter advance, the next parsed reply will
-  register a counter gap. That gap evidence is how the true C3 reply
-  shape will surface on hardware: honest by design, disclosed here and
-  in the drain's code comment.
+- The C3 reply is exactly 3 bytes, `C3 00 <counter>`, proven 2026-10-28
+  (the wire-framing list above). What the adapter does today: the write
+  paths select a page through `_select_segment`, which receives the three
+  bytes, parses them with `parse_c3_ack`, records `logicport.c3_ack`
+  evidence and advances the counter. Only the class abort still drains
+  (`_c3_drain`: at most 8 bytes, no exact byte count, budget = the
+  transport's own receive timeout) and records only `logicport.c3_drain`
+  byte-count evidence. A drained ACK does not advance the adapter's
+  counter view while the device does advance its counter on a C3, so the
+  next parsed reply after an abort raises a phantom gap. (Corrected
+  2026-12-01, issue #562 item 1: this bullet said the C3 reply shape was
+  UNPROVEN and that the adapter drained after every C3.)
 - The probe also fixed the init-order dependency: a bare device
   (unconfigured FPGA) answers a C2 read with zero bytes (three runs,
   deterministic); after the FPGA load a reply arrives in about 4 ms.

@@ -239,3 +239,34 @@ def test_the_addenda_copy_is_marked_superseded_and_kept_verbatim():
     # The copied record text is not edited.
     assert "There is no page, no register offset, and no per-cell address" in flat
     assert "It is not a page select." in flat
+
+
+def _methods_calling(call: str) -> list[str]:
+    """Names of the Plugin methods whose source contains ``call``."""
+    return sorted(
+        name
+        for name, member in inspect.getmembers(adapter_module.Plugin, inspect.isfunction)
+        if call in inspect.getsource(member)
+    )
+
+
+def test_the_c3_reply_is_recorded_as_proven_and_parsed():
+    """protocol.md's reply-grammar block still said the C3 reply shape was
+    UNPROVEN and that the adapter drains after a C3; adapter.py's _c3_drain
+    docstring, its bound's comment and the abort path's comment said the
+    same. The grammar is proven, three bytes ``C3 00 <counter>``
+    (2026-10-28), and the write paths parse it through _select_segment. Only
+    the class abort still drains."""
+    summary = _flat(_package_text("protocol.md"))
+    assert "The C3 stop frame's reply shape is UNPROVEN" not in summary
+    drain_doc = _flat(adapter_module.Plugin._c3_drain.__doc__)
+    assert "reply shape is UNPROVEN" not in drain_doc
+    adapter_source = _flat(inspect.getsource(adapter_module))
+    assert "a C3 ACK, if the device sends one" not in adapter_source
+    assert "the C3 reply shape is unproven" not in adapter_source
+    # Held to the code: who parses, who drains.
+    assert _methods_calling("proto.parse_c3_ack(") == ["_select_segment"]
+    callers = _methods_calling("self._c3_drain(")
+    assert callers == ["_class_abort"]
+    for caller in callers:
+        assert caller in drain_doc
