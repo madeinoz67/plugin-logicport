@@ -483,6 +483,35 @@ def test_a_page_select_never_leaves_without_its_priming_write():
     asyncio.run(run())
 
 
+def test_a_page_select_is_sent_on_page_change_only():
+    """The device keeps one cached segment, and so does the adapter. A second
+    select on the page already selected transmits nothing (protocol.md, wire
+    framing: "selects are sent on page change only").
+
+    No test selected the same page twice, so making _select_segment ignore
+    its cache left the whole suite green.
+    """
+    async def run():
+        host = MockHost(
+            [*_frame_send(proto.frame_c3(0x0010)),
+             _exchange(proto.stream_receive(3, 3), {"data": b"\xc3\x00\x5a"}),
+             *_frame_send(proto.frame_c1(0x0003, b"\x00")), _exact_ack(0x5B)]
+        )
+        plugin = create_plugin()
+        context = MockContext("op-1", deadline_monotonic=20.0)
+        await plugin.open(_descriptor(), host, context)
+        await context.mark_dispatch_started()
+        prime = proto.frame_c1(0x0003, b"\x00")
+        await plugin._select_segment(context, 0x0010, prime_frame=prime)
+        host.assert_complete()
+        served = len(host.transfers)
+        await plugin._select_segment(context, 0x0010, prime_frame=prime)  # cache agrees
+        assert len(host.transfers) == served
+        assert plugin._last_counter == 0x5B  # nothing answered: nothing was sent
+        await plugin.close(context)
+    asyncio.run(run())
+
+
 def test_invoke_set_trigger_sends_the_proven_chain():
     """The masks are decoded (full_load.c: seg 0x0100, offsets 0x0003/0x0008)
     and the writes go through the selecting priming write — select, mask A,
