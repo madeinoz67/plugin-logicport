@@ -3,7 +3,7 @@
   "descriptor_version": "0.1.0",
   "id": "intronix.logicport",
   "display_name": "Intronix LogicPort",
-  "description": "Intronix LogicPort 34-channel USB logic analyser (FTDI VID 0x0403 PID 0xDC48). Framing, FPGA load, and sample-plane decode are implemented from the reverse-engineered protocol; configuration-write destination registers are open items and refuse loudly. Not hardware qualified.",
+  "description": "Intronix LogicPort 34-channel USB logic analyser (FTDI VID 0x0403 PID 0xDC48). Framing, FPGA load, and sample-plane decode are implemented from the reverse-engineered protocol; the threshold DAC and trigger-mask destinations are assigned and their writes served, and the one configuration slot still unset (the C1 rate-command payload) is left unsent, never guessed. Not hardware qualified.",
   "identity": {
     "strategy": "adapter",
     "manufacturer": "Intronix",

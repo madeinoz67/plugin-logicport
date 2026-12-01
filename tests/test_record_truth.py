@@ -12,6 +12,7 @@ No hardware is contacted. Nothing here is device evidence.
 """
 
 import inspect
+import json
 from importlib.resources import files
 from pathlib import Path
 
@@ -175,3 +176,19 @@ def test_status_prose_names_the_receipt_the_code_returns():
     adapter_source = inspect.getsource(adapter_module)
     assert '"kind": proto.EVIDENCE_CAPTURE_GATE, "source": None' in adapter_source
     assert '"completion_proven": False' in adapter_source
+
+
+def _descriptions() -> dict[str, str]:
+    descriptor = json.loads(_package_text("descriptor.json"))
+    rows = {row["name"]: row["description"] for row in descriptor["parameters"]}
+    rows["<summary>"] = descriptor["description"]
+    return rows
+
+
+def test_descriptor_summary_names_the_assigned_slots():
+    """The descriptor's summary said the configuration-write destinations
+    "are open items and refuse loudly". In the code only the C1 rate-command
+    payload is unset; the threshold and mask destinations are assigned and
+    served."""
+    assert _unset_register_slots() == ["RATE_COMMAND_PAYLOAD"]  # read off the module
+    assert "destination registers are open items" not in _flat(_descriptions()["<summary>"])

@@ -1,6 +1,6 @@
 {
   "contract_version": "0.4.0",
-  "descriptor_sha256": "0f524f80f8b2066100a7eaf11f27005998e712254aa6ec67f7ba943200912599",
+  "descriptor_sha256": "4a42cf0d51cbe67b00d7866b32be4007089944813aefe2a4394d4694f03afcc7",
   "targets": [
     {
       "id": "capture",
