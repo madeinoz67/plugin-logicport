@@ -19,7 +19,7 @@ from benchweave_sdk.testing import MockContext, MockHost
 from benchweave_sdk.validation import validate_result
 
 from logicport_plugin import adapter, protocol as proto
-from logicport_plugin.adapter import create_plugin
+from logicport_plugin.adapter import _FREQUENCY_SLOTS, create_plugin
 
 import os
 
@@ -1869,6 +1869,29 @@ class _ParkOnNthHost(MockHost):
         return await super().transfer(transaction, context)
 
 
+async def _until_parked(host, task, served=3):
+    """Yield until the host has served ``served`` transfers, or ``task`` ends.
+
+    Bounded on purpose: under a mutant that ends read A before its park
+    point an unbounded loop never exits, and the suite hangs instead of
+    failing (observed under a mutant that removes the counter select write).
+    """
+    for _ in range(10_000):
+        if host._served >= served or task.done():
+            return
+        await asyncio.sleep(0)
+    pytest.fail(f"the host never served {served} transfers")
+
+
+def _operation_runs(offered):
+    """The operation ids in offer order, consecutive repeats collapsed."""
+    return [
+        operation
+        for index, operation in enumerate(offered)
+        if index == 0 or offered[index - 1] != operation
+    ]
+
+
 def test_counter_reads_are_serialized():
     """One read-select-read sequence cannot interleave with another.
 
@@ -1892,8 +1915,8 @@ def test_counter_reads_are_serialized():
                 _request("read", {"parameter": "frequency_a"}, operation_id="op-a"), context_a
             )
         )
-        while host._served < 3:
-            await asyncio.sleep(0)  # A is parked inside its first gate exchange
+        await _until_parked(host, task_a)  # A is parked before its select ACK is served
+        assert not task_a.done(), "read A ended before its park point"
         task_b = asyncio.create_task(
             plugin.execute(
                 _request("read", {"parameter": "frequency_b"}, operation_id="op-b"), context_b
@@ -1908,6 +1931,75 @@ def test_counter_reads_are_serialized():
         assert result_b["data"]["parameter"] == "frequency_b"
         assert result_a["data"]["value"] == 1234560
         assert result_b["data"]["value"] == 1234560
+        host.assert_complete()
+        await plugin.close(context_a)
+    asyncio.run(run())
+
+
+class _OfferLogHost(_ParkOnNthHost):
+    """Also record the operation that offered every transfer, served or not."""
+
+    def __init__(self, exchanges, park_before):
+        super().__init__(exchanges, park_before)
+        self.offered: list[str] = []
+
+    async def transfer(self, transaction, context):
+        self.offered.append(context.operation_id)
+        return await super().transfer(transaction, context)
+
+
+def test_read_counter_action_does_not_interleave_with_a_counter_read():
+    """The ``read_counter`` action holds the counter lock across its sweep.
+
+    ``test_counter_reads_are_serialized`` pins the lock in ``_read_frequency``.
+    This pins the other hold, in ``_action_read_counter``, which no test
+    covered: removing that lock alone left the whole suite green. The
+    counter is a multiplexer, so a sweep that interleaves with a single read
+    would tag the wrong channel's count ``quality: "valid"``.
+
+    Read A is parked inside its select exchange. The action starts while A
+    is suspended and must offer no transfer until A's whole
+    select/gate/count sequence is done; then its own four-channel sweep
+    runs as one unbroken run and continues A's command counter.
+    """
+    async def run():
+        host = _OfferLogHost(
+            _freq_script(0, 0x4F)  # read frequency_a: 9 transfers
+            + _freq_script(0, 0x52)
+            + _freq_script(1, 0x55)
+            + _freq_script(2, 0x58)
+            + _freq_script(3, 0x5B),  # the action's sweep: 36 transfers
+            park_before=3,
+        )
+        release = asyncio.get_running_loop().create_future()
+        host._release = release
+        plugin = create_plugin()
+        context_a = MockContext("op-a", deadline_monotonic=20.0)
+        await plugin.open(_descriptor(), host, context_a)
+        context_b = MockContext("op-b", deadline_monotonic=60.0)
+        task_a = asyncio.create_task(
+            plugin.execute(
+                _request("read", {"parameter": "frequency_a"}, operation_id="op-a"), context_a
+            )
+        )
+        await _until_parked(host, task_a)
+        assert not task_a.done(), "read A ended before its park point"
+        task_b = asyncio.create_task(
+            plugin.execute(
+                _request("invoke", {"action_id": "read_counter", "input": {}}, operation_id="op-b"),
+                context_b,
+            )
+        )
+        await asyncio.sleep(0)  # B runs to its next await: the lock acquire
+        offered_while_parked = len(host.offered)
+        release.set_result(None)  # A resumes and finishes its sequence
+        result_a, result_b = await asyncio.gather(task_a, task_b, return_exceptions=True)
+        assert offered_while_parked == 3, f"the action offered a transfer inside the read: {host.offered}"
+        assert _operation_runs(host.offered) == ["op-a", "op-b"], _operation_runs(host.offered)
+        assert not isinstance(result_a, BaseException) and result_a["status"] == "ok", result_a
+        assert not isinstance(result_b, BaseException) and result_b["status"] == "ok", result_b
+        assert result_a["data"]["parameter"] == "frequency_a"
+        assert set(result_b["data"]["result"]["frequencies_hz"]) == set(_FREQUENCY_SLOTS)
         host.assert_complete()
         await plugin.close(context_a)
     asyncio.run(run())
