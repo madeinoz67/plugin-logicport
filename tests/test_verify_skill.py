@@ -721,6 +721,59 @@ def test_the_module_launches_from_a_checkout_with_room_for_a_minted_run():
     assert skill("cleanup", "--run-id", run_id).returncode == 0
 
 
+def test_remove_checkout_fails_the_test_and_leaves_the_checkout_when_a_cleanup_refuses(run_id):
+    """#24: a cleanup that refuses fails the test and the checkout stays where it is.
+
+    The run has no manifest, so the public cleanup refuses it and no instance
+    starts. The checkout is this test's own. Both fixtures tear down through
+    the same helper, so a refusing run in a fixture's checkout errors that
+    test at teardown and pins nothing.
+
+    PIN (issue #24): not red-then-green evidence. It guards behaviour that
+    already held when this test was written (PR #23). The helper mutations
+    that kill it are recorded on the pull request that closes #24.
+    """
+    root = make_checkout()
+    try:
+        (root / ".verify").mkdir(mode=0o700)
+        (root / ".verify" / run_id).mkdir(mode=0o700)
+        refusal = skill_in(root, "cleanup", "--run-id", run_id)
+        refused(refusal, "ownership_unverifiable")
+        # Any exception fails the owning test, so its type is the helper's to choose.
+        with pytest.raises((Exception, pytest.fail.Exception)) as caught:
+            remove_checkout(root)
+        # pytest indents every line of an assert's message but the first.
+        failure = [line.strip() for line in str(caught.value).splitlines()]
+        stderr = [line.strip() for line in refusal.stderr.splitlines()]
+        assert run_id in failure[0], "the failure names the run"
+        assert failure[1 : 1 + len(stderr)] == stderr, "the failure carries the refusal's stderr"
+        assert root.is_dir(), "a refused cleanup leaves the checkout where it is"
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def test_remove_checkout_cleans_the_runs_then_removes_the_checkout(run_id):
+    """#24: when no cleanup refuses, the helper returns and the checkout is gone.
+
+    The checkout holds a run whose instance is serving. A removal that
+    skipped the cleanup would leave that instance behind, and an empty
+    checkout would pass without the helper cleaning anything.
+
+    PIN (issue #24): not red-then-green evidence. It guards behaviour that
+    already held when this test was written (PR #23). The helper mutations
+    that kill it are recorded on the pull request that closes #24.
+    """
+    root = make_checkout()
+    try:
+        launch = skill_in(root, "launch", "--run-id", run_id)
+        assert launch.returncode == 0, launch.stderr
+        remove_checkout(root)
+        assert not root.exists(), "the checkout is gone"
+        assert instance_pids(run_id) == [], "the helper stopped the instance through the public cleanup"
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
 @pytest.mark.parametrize("bad", ["../escape", "SHORT", "x", "a" * 80, "has/slash", "has.dot"])
 def test_a_run_id_that_is_not_a_plain_name_is_refused(bad):
     before = evidence_entries()
