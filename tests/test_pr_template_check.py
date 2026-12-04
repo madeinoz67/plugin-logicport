@@ -137,6 +137,13 @@ def test_cli_fails_untouched_template(tmp_path, capsys):
     assert "pr template:" in capsys.readouterr().err
 
 
+def test_cli_annotations_mode(tmp_path, capsys):
+    body = tmp_path / "body.md"
+    body.write_text(FILLED.replace("**Not done:** none", "**Not done:**"), encoding="utf-8")
+    assert check.main([str(body), "--annotations"]) == 1
+    assert "::error title=PR template::" in capsys.readouterr().out
+
+
 def test_cli_skips_bot_author(tmp_path, capsys):
     body = tmp_path / "body.md"
     body.write_text("", encoding="utf-8")

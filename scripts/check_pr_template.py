@@ -7,7 +7,7 @@ template is enforced rather than trusted (BP-0153@1.0.0 rule 8). Each field
 it checks is a rule a reviewer would otherwise have to remember.
 
 Usage:
-    python scripts/check_pr_template.py BODY_FILE [--author LOGIN]
+    python scripts/check_pr_template.py BODY_FILE [--author LOGIN] [--annotations]
 
 BODY_FILE holds the pull request body. `--author` is the author's GitHub
 login; a login ending in `[bot]` skips the check, because a bot fills the
@@ -19,7 +19,6 @@ Exit codes: 0 pass, 1 the body breaks the rubric, 2 the body could not be read.
 from __future__ import annotations
 
 import argparse
-import os
 import re
 import sys
 from pathlib import Path
@@ -143,6 +142,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--author", default="", help="pull request author login; a [bot] login skips the check"
     )
+    parser.add_argument(
+        "--annotations",
+        action="store_true",
+        help="print GitHub Actions ::error annotations on stdout instead of plain stderr lines",
+    )
     args = parser.parse_args(argv)
 
     if args.author.endswith("[bot]"):
@@ -160,9 +164,8 @@ def main(argv: list[str] | None = None) -> int:
         print("pr template: every required section is filled")
         return 0
 
-    in_actions = os.environ.get("GITHUB_ACTIONS") == "true"
     for problem in problems:
-        if in_actions:
+        if args.annotations:
             print(f"::error title=PR template::{problem}")
         else:
             print(f"pr template: {problem}", file=sys.stderr)

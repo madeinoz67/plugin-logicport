@@ -30,4 +30,4 @@ jobs:
         run: |
           body_file="$RUNNER_TEMP/pr-body.md"
           printf '%s' "$PR_BODY" > "$body_file"
-          python3 scripts/check_pr_template.py "$body_file" --author "$PR_AUTHOR"
+          python3 scripts/check_pr_template.py "$body_file" --author "$PR_AUTHOR" --annotations
