@@ -1,0 +1,33 @@
+# The pull request template is the rubric a change is graded against
+# (BP-0153). This job fails a pull request when a required section is
+# empty, so the template is enforced rather than trusted (rule 8).
+name: pr-template
+
+on:
+  pull_request:
+    types: [opened, edited, reopened, synchronize]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-template-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  pr-template:
+    name: PR template
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check the pull request body against the template
+        # The body is passed through env, never interpolated into the shell.
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+        run: |
+          body_file="$RUNNER_TEMP/pr-body.md"
+          printf '%s' "$PR_BODY" > "$body_file"
+          python3 scripts/check_pr_template.py "$body_file" --author "$PR_AUTHOR"

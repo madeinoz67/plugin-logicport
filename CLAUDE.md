@@ -33,3 +33,13 @@ on any disagreement. When a receive is unservable, the mock raises at
 once. For this reason, a green rehearsal does not prove a `timeout_ms`
 budget fit. Real interleaving, timing, budget fit and non-serial
 transports need `--transport serial` and hardware.
+
+## Pull requests
+
+Every pull request body fills `.github/PULL_REQUEST_TEMPLATE.md`; the
+`PR template` CI job fails a body with an empty required section or an
+unfilled field, and skips bot authors. The template is the rubric the
+change is graded against: the issue link, the door and what cannot be
+undone, the cleanup, the blocks and their grade, and the commands run
+with their results are what the review reads. Check a body locally with
+`python3 scripts/check_pr_template.py <body-file> --author <login>`.
