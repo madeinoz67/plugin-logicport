@@ -79,6 +79,9 @@ def bullet_field(text: str, name: str) -> str | None:
 def find_problems(body: str) -> list[str]:
     """Return every rubric violation in the body, in section order."""
     body = body.replace("\r\n", "\n").replace("\r", "\n")
+    # Strip comments before heading discovery: a heading inside a comment must
+    # not make the hidden text after it read as an answer.
+    body = without_comments(body)
     problems: list[str] = []
     if not body.strip():
         return ["the pull request body is empty"]
