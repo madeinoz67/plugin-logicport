@@ -84,6 +84,18 @@ def test_comment_only_section_fails():
     assert "Change: section is empty" in check.find_problems(body)
 
 
+# The comment strip once ran after heading discovery, so a body that GitHub
+# renders hidden could satisfy the gate. Both probes must fail.
+def test_fully_commented_body_fails():
+    body = "<!--\n" + FILLED + "-->"
+    assert "the pull request body is empty" in check.find_problems(body)
+
+
+def test_leading_unclosed_comment_fails():
+    body = "<!--\n" + FILLED
+    assert "the pull request body is empty" in check.find_problems(body)
+
+
 def test_missing_issue_link_fails():
     problems = check.find_problems(FILLED.replace("Closes #14", "none"))
     assert has(problems, "Intent")
